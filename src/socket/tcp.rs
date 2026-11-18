@@ -628,13 +628,27 @@ pub struct Socket<'a> {
     retransmitted_at: Instant,
     /// When the last probe was sent.
     probe_sent_at: Instant,
+    /// SND.UNA and the highest sequence number sent when the last probe was sent.
+    probe_seq: TcpSeqNumber,
+    probe_flight_end: TcpSeqNumber,
+    /// When the timeout of the last probe was armed, while an ACK of the segments sent
+    /// then, past the probed one, is an RTT sample: no duplicate ACK and no further
+    /// retransmission since the probe.
+    probe_late: Option<Instant>,
+    /// When the remote's report of an unresolved probe as a duplicate is overdue: had
+    /// the probe been needless, the ACK after it answered the original segment, and the
+    /// report took as long.
+    probe_verdict_at: Option<Instant>,
+    /// Whether the last ACK of new data had a SACK block above it: the remote holds data
+    /// past a hole.
+    remote_holds_later: bool,
     /// The remote reported the last probe as a duplicate before acknowledging new data.
     probe_needless: bool,
     /// The delay from the arming of the last probe's timeout to the ACK after the probe:
     /// the RTT sample to take if the remote reports the probe as a duplicate.
     probe_late_sample: Option<u32>,
-    /// Whether a probe was sent outside of loss recovery and the ACK of new data that
-    /// tells what it repaired has not arrived yet.
+    /// Whether a probe was sent outside of loss recovery to a remote that reports
+    /// duplicates, and it is not known yet whether it repaired a loss.
     probe_unresolved: bool,
     /// Where the remote's FIN sits, when it arrived ahead of data that is still missing.
     rx_fin_seq: Option<TcpSeqNumber>,
@@ -745,6 +759,11 @@ impl<'a> Socket<'a> {
             probe_origin: None,
             retransmitted_at: Instant::ZERO,
             probe_sent_at: Instant::ZERO,
+            probe_seq: TcpSeqNumber::default(),
+            probe_flight_end: TcpSeqNumber::default(),
+            probe_late: None,
+            probe_verdict_at: None,
+            remote_holds_later: false,
             probe_needless: false,
             probe_late_sample: None,
             probe_unresolved: false,
@@ -1164,6 +1183,9 @@ impl<'a> Socket<'a> {
         self.probe_origin = None;
         self.probe_needless = false;
         self.probe_late_sample = None;
+        self.probe_late = None;
+        self.probe_verdict_at = None;
+        self.remote_holds_later = false;
         self.probe_unresolved = false;
         self.rx_fin_seq = None;
         self.undo = None;
@@ -1712,25 +1734,18 @@ impl<'a> Socket<'a> {
         (delay > 0).then(|| Duration::from_millis(delay as _))
     }
 
-    /// Starts fast retransmit and fast recovery (RFC 6582 3.2 (2)).
-    fn start_fast_retransmit(&mut self, now: Instant) {
-        self.recover = Some(self.empty_segment_seq());
-        self.in_fast_recovery = true;
-        self.fast_retransmit_at = None;
-        self.probe_unresolved = false;
-        // The remote's reports for the retransmissions of the loss before this one may
-        // still be on their way. If they are, both losses are taken back together or
-        // not at all: the count goes on, and so does the congestion controller's record
-        // of the window before the first of them.
-        let pending = match self.undo {
+    /// The retransmissions of the losses inferred before `now` that the remote may still
+    /// report as duplicates, when a new loss is inferred. Their reports take a round
+    /// trip, so within a retransmission timeout of the last retransmission they may be
+    /// on their way: the count goes on, and so does the congestion controller's record of
+    /// the window before the first of these losses. They are taken back together or not
+    /// at all. Otherwise the earlier losses stand, and a new count starts.
+    fn pending_reports(&mut self, now: Instant) -> u16 {
+        match self.undo {
             Some(Undo {
-                retransmissions,
-                reduced: true,
-                fast: true,
+                retransmissions, ..
             }) if retransmissions > 0
-                && self.rtte.have_measurement
-                && now
-                    < self.retransmitted_at + Duration::from_millis(2 * self.rtte.srtt as u64) =>
+                && now < self.retransmitted_at + self.rtte.retransmission_timeout() =>
             {
                 retransmissions
             }
@@ -1738,7 +1753,17 @@ impl<'a> Socket<'a> {
                 self.congestion_controller.inner_mut().on_loss_confirmed();
                 0
             }
-        };
+        }
+    }
+
+    /// Starts fast retransmit and fast recovery (RFC 6582 3.2 (2)).
+    fn start_fast_retransmit(&mut self, now: Instant) {
+        self.recover = Some(self.empty_segment_seq());
+        self.in_fast_recovery = true;
+        self.fast_retransmit_at = None;
+        self.probe_unresolved = false;
+        self.probe_verdict_at = None;
+        let pending = self.pending_reports(now);
         self.undo = Some(Undo {
             retransmissions: pending,
             reduced: false,
@@ -1760,6 +1785,19 @@ impl<'a> Socket<'a> {
     /// The remote reported a duplicate segment. RFC 2883 section 5: once it has reported
     /// as many duplicates as segments were resent, none of them was needed.
     fn on_dsack(&mut self) {
+        if self.probe_unresolved {
+            // The probe was the duplicate: nothing was lost, and the ACK after the probe
+            // answers the segment sent when the probe timeout was armed.
+            self.probe_unresolved = false;
+            self.probe_verdict_at = None;
+            if self.probe_origin.is_some() {
+                self.probe_needless = true;
+            } else if let Some(late) = self.probe_late_sample.take() {
+                self.probe_late = None;
+                self.rtte.sample(late);
+            }
+            return;
+        }
         if let Some(undo) = &mut self.undo
             && undo.retransmissions > 0
         {
@@ -1782,15 +1820,8 @@ impl<'a> Socket<'a> {
         }
         if undo.fast {
             self.reorder_mult = (self.reorder_mult + 1).min(REORDER_MULT_MAX);
-        } else if self.probe_origin.is_some() {
-            // The ACK the probe waits for is still to come.
-            self.probe_needless = true;
-        } else if let Some(late) = self.probe_late_sample.take() {
-            // The ACK after the probe answered the original segment.
-            self.rtte.sample(late);
         }
         self.in_fast_recovery = false;
-        self.probe_unresolved = false;
     }
 
     /// Number of octets transmitted but not yet ACKed.
@@ -2588,45 +2619,79 @@ impl<'a> Socket<'a> {
         }
 
         if ack_len > 0 {
-            // The ACK after a probe answers the probe or, if the probe was needless, the
-            // original segment, sent when the probe timeout was armed. Retransmissions
-            // suppress every other RTT sample (Karn), and an estimate that stays below
-            // the path's delay would make every probe needless, so this ACK is a sample:
-            // its delay since the probe, which is never too long, and its delay since
-            // the arming once the remote reports the probe as a duplicate.
-            if let Some(armed_at) = self.probe_origin.take() {
-                let late = (cx.now() - armed_at).total_millis() as u32;
+            // Retransmissions suppress every regular RTT sample (Karn), and an estimate
+            // that stays below the path's delay would make every probe needless, so the
+            // ACKs after a probe are samples.
+            let now = cx.now();
+            let hole = repr.ack_number.is_some_and(|ack_number| {
+                repr.sack_ranges
+                    .iter()
+                    .flatten()
+                    .any(|&(left, _)| TcpSeqNumber(left as i32) > ack_number)
+            });
+            self.remote_holds_later = hole;
+            if hole {
+                self.probe_late = None;
+            }
+            let past_probed = repr.ack_number.is_some_and(|ack_number| {
+                ack_number > self.probe_seq + self.remote_mss && ack_number <= self.probe_flight_end
+            });
+            if past_probed && let Some(armed_at) = self.probe_late.take() {
+                // This ACK covers a segment past the probed one that was sent once, by
+                // the time the probe timeout was armed, and the remote never reported a
+                // hole before it: it holds the probed segment from before the probe,
+                // and the round trip has taken at least this long.
+                self.probe_origin = None;
+                self.probe_needless = false;
+                self.probe_late_sample = None;
+                self.probe_unresolved = false;
+                self.probe_verdict_at = None;
+                self.rtte.sample((now - armed_at).total_millis() as u32);
+            } else if let Some(armed_at) = self.probe_origin.take() {
+                // The first ACK answers the probe or, if the probe was needless, the
+                // original segment, sent when the probe timeout was armed: its delay
+                // since the probe is never too long, and its delay since the arming is
+                // right once the remote reports the probe as a duplicate.
+                let late = (now - armed_at).total_millis() as u32;
                 if self.probe_needless {
                     self.probe_needless = false;
+                    self.probe_late = None;
                     self.rtte.sample(late);
                 } else {
                     self.rtte
-                        .sample((cx.now() - self.probe_sent_at).total_millis() as u32);
+                        .sample((now - self.probe_sent_at).total_millis() as u32);
                     self.probe_late_sample = Some(late);
+                    if self.probe_unresolved && self.probe_verdict_at.is_none() {
+                        // The report travels like that ACK did; on a link that
+                        // delivers in slots, up to twice as long.
+                        let wait = Duration::from_millis(u64::from(2 * late + PTO_MARGIN));
+                        self.probe_verdict_at = Some(self.probe_sent_at + wait);
+                    }
                 }
             }
-            // The first ACK of new data after a probe outside of loss recovery: unless
-            // the remote has reported the probe as a duplicate, the probe repaired a loss
-            // (RFC 8985 7.4.2), which gets its congestion response now. If the remote
-            // holds data above this ACK, more is missing and fast recovery resends it.
-            if self.probe_unresolved {
-                self.probe_unresolved = false;
-                let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_loss(cx.now(), in_flight);
-                if let Some(undo) = &mut self.undo {
-                    undo.reduced = true;
-                }
-                let hole = repr.ack_number.is_some_and(|ack_number| {
-                    repr.sack_ranges
-                        .iter()
-                        .flatten()
-                        .any(|&(left, _)| TcpSeqNumber(left as i32) > ack_number)
-                });
-                if hole && self.recover.is_none() {
-                    self.recover = Some(self.empty_segment_seq());
-                    self.in_fast_recovery = true;
+            // A probe outside of loss recovery repaired a loss unless the remote reports
+            // it as a duplicate (RFC 8985 7.4.2). The loss gets its congestion response
+            // once it shows: the remote holds data above this ACK, the report is overdue,
+            // or the remote acknowledges what was sent after the probe, which it
+            // received after the probe. While segments from before the probe are
+            // outstanding, more of them are missing and fast recovery resends them.
+            if self.probe_unresolved
+                && let Some(ack_number) = repr.ack_number
+            {
+                let overdue = self.probe_verdict_at.is_some_and(|at| now >= at);
+                if hole || overdue || ack_number > self.probe_flight_end {
+                    self.probe_unresolved = false;
+                    self.probe_verdict_at = None;
+                    let in_flight = self.flight_size();
+                    self.congestion_controller.inner_mut().on_loss_confirmed();
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_loss(now, in_flight);
+                    self.undo = None;
+                    if (hole || ack_number < self.probe_flight_end) && self.recover.is_none() {
+                        self.recover = Some(self.empty_segment_seq());
+                        self.in_fast_recovery = true;
+                    }
                 }
             }
             // New data is acknowledged: the next stall may be probed again.
@@ -2667,6 +2732,7 @@ impl<'a> Socket<'a> {
                 {
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
+                    self.probe_late = None;
 
                     net_debug!(
                         "received duplicate ACK for seq {} (duplicate nr {}{})",
@@ -3130,6 +3196,8 @@ impl<'a> Socket<'a> {
                 self.probe_origin = None;
                 self.probe_needless = false;
                 self.probe_late_sample = None;
+                self.probe_late = None;
+                self.probe_verdict_at = None;
                 self.probe_unresolved = false;
                 self.fast_retransmit_at = None;
                 // A timeout is not undone.
@@ -3148,6 +3216,7 @@ impl<'a> Socket<'a> {
                     undo.retransmissions = undo.retransmissions.saturating_add(1);
                 }
                 self.retransmitted_at = cx.now();
+                self.probe_late = None;
 
                 self.pending_fast_retransmit = true;
             }
@@ -3178,34 +3247,45 @@ impl<'a> Socket<'a> {
                 self.probe_sent_at = cx.now();
                 self.probe_needless = false;
                 self.probe_late_sample = None;
+                self.probe_seq = self.local_seq_no;
+                self.probe_flight_end = self.remote_last_seq;
+                // A duplicate ACK or a SACK block before the probe reports a hole too.
+                self.probe_late = (self.recover.is_none()
+                    && self.local_rx_dup_acks == 0
+                    && !self.remote_holds_later)
+                    .then_some(self.probe_armed_at);
                 // In fast recovery, or after a timeout, the probe only resends: the
                 // window was already reduced for this loss. Outside of loss recovery:
                 if self.recover.is_some() {
-                } else if matches!(
-                    self.undo,
-                    Some(Undo {
-                        fast: false,
-                        reduced: true,
-                        ..
-                    })
-                ) {
-                    // The probe before this one was answered and not reported as a
-                    // duplicate, so it repaired a loss and the window was reduced for
-                    // it. More of the same flight is missing: fast recovery resends it
-                    // on each partial ACK.
+                    if let Some(undo) = &mut self.undo {
+                        undo.retransmissions = undo.retransmissions.saturating_add(1);
+                    }
+                } else if self.probe_unresolved
+                    && self.probe_verdict_at.is_some_and(|at| cx.now() >= at)
+                {
+                    // The probe before this one was answered, and the remote's report
+                    // of it as a duplicate is overdue: it repaired a loss, and more of
+                    // the same flight is missing. The window is reduced, and fast
+                    // recovery resends the rest on each partial ACK.
+                    self.probe_unresolved = false;
+                    self.probe_verdict_at = None;
+                    self.probe_late = None;
+                    let in_flight = self.flight_size();
+                    self.congestion_controller.inner_mut().on_loss_confirmed();
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_loss(cx.now(), in_flight);
+                    self.undo = None;
                     self.recover = Some(self.empty_segment_seq());
                     self.in_fast_recovery = true;
                 } else if self.remote_has_sack {
                     // The remote reports duplicates, so whether the probe was needed
-                    // shows: the next ACK of new data decides on the congestion
-                    // response, and a report of the probe as a duplicate withdraws it.
-                    self.probe_unresolved = true;
-                    self.congestion_controller.inner_mut().on_loss_confirmed();
-                    self.undo = Some(Undo {
-                        retransmissions: 0,
-                        reduced: false,
-                        fast: false,
-                    });
+                    // will show: the probe only resends, and the congestion response
+                    // waits for the verdict (see the ACK processing).
+                    if !self.probe_unresolved {
+                        self.probe_unresolved = true;
+                        self.probe_verdict_at = None;
+                    }
                 } else {
                     // Nothing will tell: the probe starts fast recovery, as a third
                     // duplicate ACK would.
@@ -3217,9 +3297,6 @@ impl<'a> Socket<'a> {
                     self.recover = Some(self.empty_segment_seq());
                     self.in_fast_recovery = true;
                     self.undo = None;
-                }
-                if let Some(undo) = &mut self.undo {
-                    undo.retransmissions = undo.retransmissions.saturating_add(1);
                 }
                 self.retransmitted_at = cx.now();
                 self.pending_fast_retransmit = true;
@@ -8497,31 +8574,43 @@ mod test {
         assert_eq!(s.recover, None);
         assert!(s.probe_unresolved);
 
-        // Nothing was lost: the ACKs were only late. They resend nothing, and the first
-        // one is an RTT sample taken from the probe (10 ms).
+        // Nothing was lost: the ACKs were only late. The first one covers the probed
+        // segment and is an RTT sample taken from the probe (10 ms); what it answers
+        // is open.
         ack_at(&mut s, 140, 7);
         assert_eq!(s.rtte.srtt, 10);
-        assert!(!s.probe_unresolved);
-        assert_eq!(
-            s.undo,
-            Some(Undo {
-                retransmissions: 1,
-                reduced: true,
-                fast: false
-            })
-        );
+        assert!(s.probe_unresolved);
+        assert_eq!(s.probe_verdict_at, Some(Instant::from_millis(220)));
         recv_nothing!(s, time 140);
+        // The next one covers `CCC`, sent once and by 100 ms, and no hole was ever
+        // reported: the remote had `bbb` before the probe, and the round trip takes
+        // 41 ms.
         ack_at(&mut s, 141, 10);
+        assert!(!s.probe_unresolved);
+        assert_eq!(s.rtte.srtt, 14);
         ack_at(&mut s, 142, 13);
         assert!(!s.in_fast_recovery);
 
-        // The remote reports the probe as a duplicate: the loss is withdrawn, and the
-        // first ACK answered the segment sent when the probe timeout was armed (40 ms).
+        // The remote's report of the probe as a duplicate changes nothing any more.
         dsack_at(&mut s, 150, 13, 4, 7);
         assert_eq!(s.rtte.srtt, 14);
-        assert_eq!(s.undo, None);
         assert_eq!(s.local_rx_dup_acks, 0);
         recv_nothing!(s, time 5000);
+    }
+
+    #[test]
+    fn test_tail_loss_probe_reported_as_a_duplicate_after_the_ack() {
+        let mut s = socket_with_probe_sent();
+        ack_at(&mut s, 140, 7);
+        assert_eq!(s.rtte.srtt, 10);
+        assert!(s.probe_unresolved);
+        // The remote reports the probe as a duplicate: nothing was lost, and the ACK
+        // before answered the segment sent when the probe timeout was armed (40 ms).
+        dsack_at(&mut s, 150, 7, 4, 7);
+        assert!(!s.probe_unresolved);
+        assert_eq!(s.probe_verdict_at, None);
+        assert_eq!(s.rtte.srtt, 14);
+        assert!(!s.in_fast_recovery);
     }
 
     #[test]
@@ -8576,36 +8665,132 @@ mod test {
         assert_eq!(s.recover, None);
     }
 
-    #[test]
-    fn test_second_tail_loss_probe_starts_fast_recovery() {
-        let mut s = socket_with_probe_sent();
-        // The probe is acknowledged and not reported as a duplicate, and nothing else
-        // comes: the rest of the flight is lost too. The next probe starts fast
-        // recovery, so the partial ACKs after it resend at once.
-        ack_at(&mut s, 140, 7);
-        assert!(!s.in_fast_recovery);
-        let probe_at = match s.timer {
+    /// When the probe timeout armed on `s` expires.
+    fn probe_at(s: &TestSocket) -> i64 {
+        match s.timer {
             Timer::Retransmit {
                 probe_at: Some(probe_at),
                 ..
-            } => probe_at,
+            } => probe_at.total_millis(),
             _ => panic!("no probe armed"),
-        };
-        recv!(s, time probe_at.total_millis(), Ok(TcpRepr {
+        }
+    }
+
+    #[test]
+    fn test_tail_loss_probe_after_an_overdue_report_starts_fast_recovery() {
+        let mut s = socket_with_probe_sent();
+        // The probe is acknowledged and nothing else comes: the rest of the flight is
+        // lost too. By the next probe the remote's report of the first as a duplicate
+        // is overdue, so it repaired a loss: the window is reduced, and fast recovery
+        // resends on the partial ACKs.
+        ack_at(&mut s, 140, 7);
+        assert!(s.probe_unresolved);
+        s.probe_verdict_at = Some(Instant::from_millis(150));
+        let probe_at = probe_at(&s);
+        recv!(s, time probe_at, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 7,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"CCC"[..],
             ..RECV_TEMPL
         }));
+        assert!(!s.probe_unresolved);
         assert!(s.in_fast_recovery);
         assert_eq!(s.recover, Some(LOCAL_SEQ + 13));
-        ack_at(&mut s, probe_at.total_millis() + 10, 10);
-        recv!(s, time probe_at.total_millis() + 10, Ok(TcpRepr {
+        ack_at(&mut s, probe_at + 10, 10);
+        recv!(s, time probe_at + 10, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 10,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"ddd"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn test_tail_loss_probe_before_the_report_is_due_only_resends() {
+        let mut s = socket_with_probe_sent();
+        // The second probe comes before a report of the first could have arrived
+        // (220 ms): it only resends. The ACK after that time is a partial ACK of a
+        // flight with losses.
+        ack_at(&mut s, 140, 7);
+        let probe_at = probe_at(&s);
+        assert!(probe_at < 220);
+        recv!(s, time probe_at, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 7,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"CCC"[..],
+            ..RECV_TEMPL
+        }));
+        assert!(s.probe_unresolved);
+        assert!(!s.in_fast_recovery);
+        assert_eq!(s.probe_verdict_at, Some(Instant::from_millis(220)));
+        ack_at(&mut s, 230, 10);
+        assert!(!s.probe_unresolved);
+        assert!(s.in_fast_recovery);
+        assert_eq!(s.recover, Some(LOCAL_SEQ + 13));
+        recv!(s, time 230, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 10,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ddd"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_tail_loss_probe_is_a_loss_once_later_data_is_acknowledged() {
+        let mut s = socket_with_rtt_measurement();
+        s.remote_has_sack = true;
+        s.send_slice(b"bbbCCCddd").unwrap();
+        for (i, payload) in [b"bbb", b"CCC", b"ddd"].into_iter().enumerate() {
+            recv!(s, time 100, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 4 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &payload[..],
+                ..RECV_TEMPL
+            }));
+        }
+        // The remote holds `CCC` and not `bbb`.
+        assert_eq!(
+            send(
+                &mut s,
+                Instant::from_millis(110),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 4),
+                    sack_ranges: [
+                        Some(((LOCAL_SEQ + 7).0 as u32, (LOCAL_SEQ + 10).0 as u32)),
+                        None,
+                        None
+                    ],
+                    ..SEND_TEMPL
+                }
+            ),
+            None
+        );
+        let probe_at = probe_at(&s);
+        recv!(s, time probe_at, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 4,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"bbb"[..],
+            ..RECV_TEMPL
+        }));
+        assert!(s.probe_unresolved);
+        // A hole was reported, so an ACK past the probed segment is no RTT sample from
+        // before the probe, and whether the probe repaired the hole stays open.
+        ack_at(&mut s, probe_at + 10, 13);
+        assert!(s.probe_unresolved);
+        // The remote acknowledges what was sent after the probe and has not reported
+        // the probe as a duplicate: the probe repaired a loss. Nothing else is missing.
+        s.send_slice(b"eee").unwrap();
+        recv!(s, time probe_at + 10, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 13,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"eee"[..],
+            ..RECV_TEMPL
+        }));
+        ack_at(&mut s, probe_at + 20, 16);
+        assert!(!s.probe_unresolved);
+        assert!(!s.in_fast_recovery);
+        assert_eq!(s.recover, None);
     }
 
     /// `socket_with_rtt_measurement` with four segments sent at 1000 ms and three
