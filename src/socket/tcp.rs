@@ -541,6 +541,8 @@ pub struct Socket<'a> {
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
+    /// The socket closed on a reset from the remote endpoint.
+    rst_received: bool,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -673,6 +675,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
+            rst_received: false,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -1067,6 +1070,17 @@ impl<'a> Socket<'a> {
         self.state
     }
 
+    /// Return whether the socket closed on a reset from the remote endpoint.
+    ///
+    /// A reader can tell a connection the remote endpoint reset from one it closed with a
+    /// FIN, which both leave the socket unable to receive. The flag stays set while the
+    /// socket is in the `CLOSED` state and is cleared when it is opened again. An
+    /// [abort](#method.abort) or a timeout does not set it.
+    #[inline]
+    pub fn reset_received(&self) -> bool {
+        self.rst_received
+    }
+
     fn reset(&mut self) {
         let rx_cap_log2 =
             mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
@@ -1078,6 +1092,7 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.rst_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
@@ -2195,6 +2210,7 @@ impl<'a> Socket<'a> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
+                self.rst_received = true;
                 self.set_state(State::Closed);
                 self.tuple = None;
                 return None;
@@ -6015,6 +6031,32 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closed);
+        assert!(s.reset_received());
+    }
+
+    #[test]
+    fn test_reset_received_is_cleared_on_reopen_and_not_set_by_close() {
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert!(s.reset_received());
+        s.listen(LOCAL_PORT).unwrap();
+        assert!(!s.reset_received());
+
+        let mut s = socket_established();
+        s.abort();
+        assert_eq!(s.state, State::Closed);
+        assert!(!s.reset_received());
+
+        let s = socket_close_wait();
+        assert!(!s.reset_received());
     }
 
     #[test]
