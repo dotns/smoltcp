@@ -225,6 +225,9 @@ assembler-max-segment-count-4 = [] # Default
 assembler-max-segment-count-8 = []
 assembler-max-segment-count-16 = []
 assembler-max-segment-count-32 = []
+assembler-max-segment-count-64 = []
+assembler-max-segment-count-128 = []
+assembler-max-segment-count-256 = []
 
 reassembly-buffer-size-256 = []
 reassembly-buffer-size-512 = []
