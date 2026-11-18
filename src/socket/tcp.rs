@@ -3279,9 +3279,10 @@ impl<'a> Socket<'a> {
             let rto = self.rtte.retransmission_timeout();
             let probe = self.probe_timeout();
             self.timer.set_for_retransmit(cx.now(), rto, probe);
-        } else if repr.segment_len() > 0 {
+        } else if repr.segment_len() > 0 && self.recover.is_none() {
             // RFC 8985 (7.2): every segment sent restarts the probe timeout, but not the
-            // retransmission timeout.
+            // retransmission timeout. In loss recovery the probe watches the retransmission,
+            // so the new segments each duplicate ACK lets out must not push it back.
             let probe = self.probe_timeout();
             self.timer.rearm_probe(cx.now(), probe);
         }
@@ -8221,6 +8222,52 @@ mod test {
         ack_at(&mut s, 1055, 16);
         assert!(!s.in_fast_recovery);
         assert!(s.timer.is_idle());
+    }
+
+    #[test]
+    fn test_tail_loss_probe_resends_a_lost_fast_retransmission_while_new_data_goes_out() {
+        let mut s = socket_with_rtt_measurement();
+        s.send_slice(b"bbbCCCdddEEE").unwrap();
+        for (i, payload) in [b"bbb", b"CCC", b"ddd", b"EEE"].into_iter().enumerate() {
+            recv!(s, time 1000, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 4 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &payload[..],
+                ..RECV_TEMPL
+            }));
+        }
+        for time in [1010, 1012, 1014] {
+            ack_at(&mut s, time, 4);
+        }
+        recv!(s, time 1015, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 4,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"bbb"[..],
+            ..RECV_TEMPL
+        }));
+
+        // The fast retransmission is lost, and further duplicate ACKs let new data go out.
+        // The new segments must not push the probe out until the duplicates stop.
+        for (i, (time, payload)) in [(1020, b"fff"), (1030, b"ggg"), (1040, b"hhh")]
+            .into_iter()
+            .enumerate()
+        {
+            s.send_slice(payload).unwrap();
+            ack_at(&mut s, time, 4);
+            recv!(s, time time, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 16 + 3 * i,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &payload[..],
+                ..RECV_TEMPL
+            }));
+        }
+        recv_nothing!(s, time 1044);
+        recv!(s, time 1045, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 4,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"bbb"[..],
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
