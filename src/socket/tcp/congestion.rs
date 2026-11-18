@@ -34,6 +34,16 @@ pub(super) trait Controller {
     /// Fired after an inferred loss via three duplicate acks.
     fn on_loss(&mut self, now: Instant, in_flight: usize) {}
 
+    /// Fired when the losses reported by `on_loss` since the last `on_loss_confirmed`
+    /// turned out not to be any: every retransmission since was reported as a duplicate
+    /// by the remote (RFC 2883). The window as it was before the first of them is
+    /// restored unless a timeout came in between.
+    fn on_spurious_loss(&mut self) {}
+
+    /// Fired before `on_loss` when the losses reported earlier are no longer in doubt:
+    /// `on_spurious_loss` restores nothing from before this point.
+    fn on_loss_confirmed(&mut self) {}
+
     fn pre_transmit(&mut self, now: Instant) {}
 
     fn post_transmit(&mut self, now: Instant, len: usize) {}

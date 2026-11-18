@@ -17,6 +17,8 @@ pub struct Reno {
     // are retransmissions of the same segment and must not reduce ssthresh
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
+    // `cwnd` and `ssthresh` before the last `on_loss`, until a timeout.
+    prior: Option<(usize, usize)>,
 }
 
 impl Reno {
@@ -28,6 +30,7 @@ impl Reno {
             rwnd: DEFAULT_MSS.saturating_mul(64),
             in_fast_recovery: false,
             in_rto_recovery: false,
+            prior: None,
         }
     }
 }
@@ -57,8 +60,9 @@ impl Controller for Reno {
         }
 
         let inc = if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
-            len.min(self.mss)
+            // Slow start: increase `cwnd` by the octets acknowledged, up to `ssthresh` (an
+            // ACK stands for as many segments as it covers, RFC 3465).
+            len.min(self.ssthresh - self.cwnd)
         } else {
             // Congestion avoidance: increase by ~1 MSS per RTT.
             (self.mss * self.mss / self.cwnd).max(1)
@@ -88,6 +92,7 @@ impl Controller for Reno {
     fn on_loss(&mut self, _now: Instant, in_flight: usize) {
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
+            self.prior.get_or_insert((self.cwnd, self.ssthresh));
             self.ssthresh = (in_flight >> 1).max(2 * self.mss);
             self.cwnd = self.ssthresh.min(self.rwnd).saturating_add(3 * self.mss);
 
@@ -95,7 +100,20 @@ impl Controller for Reno {
         }
     }
 
+    fn on_loss_confirmed(&mut self) {
+        self.prior = None;
+    }
+
+    fn on_spurious_loss(&mut self) {
+        if let Some((cwnd, ssthresh)) = self.prior.take() {
+            self.cwnd = self.cwnd.max(cwnd).min(self.rwnd).max(self.mss);
+            self.ssthresh = ssthresh;
+            self.in_fast_recovery = false;
+        }
+    }
+
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.prior = None;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
         // the previous RTO), ssthresh is held constant.
@@ -223,15 +241,15 @@ mod test {
         assert_eq!(reno.ssthresh, inflight / 2);
         assert_eq!(reno.window(), MSS);
 
-        // slow start grows by at most the MSS per ack
+        // slow start grows by the number of ACKed bytes (RFC 3465)
         let initial_cwnd = reno.window();
-        for i in 0..10 {
+        for i in 0..4 {
             let initial_cwnd = reno.window();
             let now = Instant::from_millis(i);
             ack(&mut reno, MSS * 2, now);
-            assert_eq!(reno.window(), initial_cwnd + MSS);
+            assert_eq!(reno.window(), initial_cwnd + MSS * 2);
         }
-        assert_eq!(reno.window(), initial_cwnd + MSS * 10);
+        assert_eq!(reno.window(), initial_cwnd + MSS * 8);
 
         // slow start uses the number of ACKed bytes if they're less than the MSS
         let initial_cwnd = reno.window();
@@ -500,5 +518,66 @@ mod test {
         reno.set_remote_window(64 * 1024 * 1024);
 
         println!("{reno:?}");
+    }
+
+    #[test]
+    fn slow_start_counts_the_octets_of_an_ack_up_to_ssthresh() {
+        let mut reno = Reno::new();
+        reno.set_mss(MSS);
+        reno.set_remote_window(64 * MSS);
+        let cwnd = reno.window();
+        // One ACK for four segments opens the window by four segments.
+        reno.on_ack(Instant::from_millis(0), 4 * MSS, 0, &rtte());
+        assert_eq!(reno.window(), cwnd + 4 * MSS);
+        // Slow start does not pass `ssthresh`.
+        reno.ssthresh = reno.window() + MSS;
+        reno.on_ack(Instant::from_millis(0), 4 * MSS, 0, &rtte());
+        assert_eq!(reno.window(), cwnd + 5 * MSS);
+    }
+
+    #[test]
+    fn a_spurious_loss_restores_the_window() {
+        let mut reno = Reno::new();
+        reno.set_mss(MSS);
+        reno.set_remote_window(64 * MSS);
+        reno.on_ack(Instant::from_millis(0), 8 * MSS, 0, &rtte());
+        let (cwnd, ssthresh) = (reno.window(), reno.ssthresh);
+        reno.on_loss(Instant::from_millis(1), cwnd);
+        assert!(reno.ssthresh < ssthresh);
+        reno.on_ack(Instant::from_millis(2), MSS, 0, &rtte());
+        assert!(reno.window() < cwnd);
+        reno.on_spurious_loss();
+        assert_eq!((reno.window(), reno.ssthresh), (cwnd, ssthresh));
+        // Only once, and not after a timeout.
+        reno.on_loss(Instant::from_millis(3), cwnd);
+        reno.on_rto(Instant::from_millis(4), cwnd);
+        reno.on_spurious_loss();
+        assert_eq!(reno.window(), MSS);
+    }
+
+    #[test]
+    fn losses_in_doubt_are_restored_together() {
+        let mut reno = Reno::new();
+        reno.set_mss(MSS);
+        reno.set_remote_window(64 * MSS);
+        reno.on_ack(Instant::from_millis(0), 8 * MSS, 0, &rtte());
+        let cwnd = reno.window();
+        reno.on_loss(Instant::from_millis(1), cwnd);
+        reno.on_ack(Instant::from_millis(2), MSS, 0, &rtte());
+        let reduced = reno.window();
+        assert!(reduced < cwnd);
+        // A second loss while the first is in doubt: the first window is kept.
+        reno.on_loss(Instant::from_millis(3), reduced);
+        reno.on_spurious_loss();
+        assert_eq!(reno.window(), cwnd);
+
+        // Once the first loss is confirmed, only the second is restored.
+        reno.on_loss(Instant::from_millis(4), cwnd);
+        reno.on_ack(Instant::from_millis(5), MSS, 0, &rtte());
+        let reduced = reno.window();
+        reno.on_loss_confirmed();
+        reno.on_loss(Instant::from_millis(6), reduced);
+        reno.on_spurious_loss();
+        assert!(reno.window() < cwnd);
     }
 }

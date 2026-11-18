@@ -33,6 +33,19 @@ pub struct Cubic {
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
+    prior: Option<Prior>,        // the state before the last `on_loss`, until a timeout
+}
+
+/// What `on_loss` changes, as it was before.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+struct Prior {
+    w_max: usize,
+    cwnd: usize,
+    ssthresh: usize,
+    w_est: f64,
+    cwnd_prior: usize,
+    recovery_start: Option<Instant>,
 }
 
 impl Cubic {
@@ -51,6 +64,7 @@ impl Cubic {
             in_fast_recovery: false,
             in_rto_recovery: false,
             idle_start: None,
+            prior: None,
         };
         cubic.recompute_k();
         cubic
@@ -91,8 +105,6 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
-
         self.absorb_idle(now);
 
         if in_flight == 0 {
@@ -117,10 +129,14 @@ impl Controller for Cubic {
             self.w_est = self.cwnd as f64;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
+            // Slow start: increase `cwnd` by the octets acknowledged, up to `ssthresh`. An
+            // ACK stands for as many segments as it covers: a receiver that acknowledges
+            // every other segment, or many at once after reordering, must not slow the
+            // start down (RFC 9438 section 4.10, as RFC 5681 allows with RFC 3465).
             self.cwnd = self
                 .cwnd
-                .saturating_add(segment)
+                .saturating_add(len)
+                .min(self.ssthresh.max(self.cwnd))
                 .min(self.rwnd)
                 .max(self.mss);
             return;
@@ -153,7 +169,7 @@ impl Controller for Cubic {
                 ALPHA_CUBIC
             };
 
-            self.w_est += alpha * self.mss as f64 * segment as f64 / self.cwnd as f64;
+            self.w_est += alpha * self.mss as f64 * len as f64 / self.cwnd as f64;
             self.w_est
         };
 
@@ -174,7 +190,7 @@ impl Controller for Cubic {
 
         // TODO: clamps to 0 on small w_cubic_target (i.e. close to plateau)
         // add additional counter (linux `cwnd_cnt`?) to track "lost" bytes
-        let increment = (w_cubic_target as usize).saturating_sub(self.cwnd) * segment / self.cwnd;
+        let increment = (w_cubic_target as usize).saturating_sub(self.cwnd) * len / self.cwnd;
         self.cwnd = (self.cwnd + increment).min(self.rwnd).max(self.mss);
     }
 
@@ -204,6 +220,15 @@ impl Controller for Cubic {
         self.idle_start = None;
         // Only cut window size on first entrance to fast recovery.
         if !self.in_fast_recovery {
+            self.prior.get_or_insert(Prior {
+                w_max: self.w_max,
+                cwnd: self.cwnd,
+                ssthresh: self.ssthresh,
+                w_est: self.w_est,
+                cwnd_prior: self.cwnd_prior,
+                recovery_start: self.recovery_start,
+            });
+
             // RFC 9438 §4.3: remember the cwnd at this congestion event so W_est can
             // detect when it has recovered and switch α_cubic to 1.
             self.cwnd_prior = self.cwnd;
@@ -229,7 +254,26 @@ impl Controller for Cubic {
         }
     }
 
+    fn on_loss_confirmed(&mut self) {
+        self.prior = None;
+    }
+
+    fn on_spurious_loss(&mut self) {
+        // RFC 9438 §4.9: the state before the congestion event is restored.
+        if let Some(prior) = self.prior.take() {
+            self.w_max = prior.w_max;
+            self.cwnd = self.cwnd.max(prior.cwnd).min(self.rwnd).max(self.mss);
+            self.ssthresh = prior.ssthresh;
+            self.w_est = prior.w_est;
+            self.cwnd_prior = prior.cwnd_prior;
+            self.recovery_start = prior.recovery_start;
+            self.in_fast_recovery = false;
+            self.recompute_k();
+        }
+    }
+
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
+        self.prior = None;
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since
         // the previous RTO), ssthresh is held constant.
@@ -528,15 +572,15 @@ mod test {
         assert_eq!(cubic.recovery_start, None);
         assert_eq!(cubic.w_max, w_max_before_rto);
 
-        // slow start grows by at most the MSS per ack
+        // slow start grows by the number of ACKed bytes (RFC 3465)
         let initial_cwnd = cubic.window();
-        for i in 0..10 {
+        for i in 0..4 {
             let initial_cwnd = cubic.window();
             let now = Instant::from_millis(i);
             ack(&mut cubic, MSS * 2, now);
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), initial_cwnd + MSS * 2);
         }
-        assert_eq!(cubic.window(), initial_cwnd + MSS * 10);
+        assert_eq!(cubic.window(), initial_cwnd + MSS * 8);
 
         // slow start uses the number of ACKed bytes if they're less than the MSS
         let initial_cwnd = cubic.window();
@@ -583,7 +627,7 @@ mod test {
             time += 1;
             let initial_cwnd = cubic.window();
             ack(&mut cubic, MSS, Instant::from_millis(time));
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), (initial_cwnd + MSS).min(cubic.ssthresh));
         }
         assert!(cubic.window() >= cubic.ssthresh);
         assert!(cubic.window() < cubic.ssthresh + MSS);
@@ -681,5 +725,54 @@ mod test {
             max_err < 0.0005,
             "cube_root({max_err_at}) = {max_err_found}, expected ~{max_err_expected}, rel err {max_err:.3e}"
         );
+    }
+
+    #[test]
+    fn a_spurious_loss_restores_the_window() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        cubic.set_remote_window(64 * MSS);
+        ack(&mut cubic, 8 * MSS, Instant::from_millis(0));
+        let (cwnd, ssthresh, w_max) = (cubic.window(), cubic.ssthresh, cubic.w_max);
+        cubic.on_loss(Instant::from_millis(1), cwnd);
+        assert!(cubic.ssthresh < ssthresh);
+        assert!(cubic.in_fast_recovery);
+        cubic.on_spurious_loss();
+        assert!(!cubic.in_fast_recovery);
+        assert_eq!(
+            (cubic.window(), cubic.ssthresh, cubic.w_max),
+            (cwnd, ssthresh, w_max)
+        );
+        // Only once, and not after a timeout.
+        cubic.on_loss(Instant::from_millis(3), cwnd);
+        cubic.on_rto(Instant::from_millis(4), cwnd);
+        cubic.on_spurious_loss();
+        assert_eq!(cubic.window(), MSS);
+    }
+
+    #[test]
+    fn losses_in_doubt_are_restored_together() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        cubic.set_remote_window(64 * MSS);
+        ack(&mut cubic, 8 * MSS, Instant::from_millis(0));
+        let cwnd = cubic.window();
+        cubic.on_loss(Instant::from_millis(1), cwnd);
+        cubic.on_ack(Instant::from_millis(2), MSS, 0, &rtte());
+        let reduced = cubic.window();
+        assert!(reduced < cwnd);
+        // A second loss while the first is in doubt: the first window is kept.
+        cubic.on_loss(Instant::from_millis(3), reduced);
+        cubic.on_spurious_loss();
+        assert_eq!(cubic.window(), cwnd);
+
+        // Once the first loss is confirmed, only the second is restored.
+        cubic.on_loss(Instant::from_millis(4), cwnd);
+        cubic.on_ack(Instant::from_millis(5), MSS, 0, &rtte());
+        let reduced = cubic.window();
+        cubic.on_loss_confirmed();
+        cubic.on_loss(Instant::from_millis(6), reduced);
+        cubic.on_spurious_loss();
+        assert!(cubic.window() < cwnd);
     }
 }
