@@ -1762,7 +1762,9 @@ impl<'a> Socket<'a> {
     }
 
     fn pacing_deadline(&self, now: Instant) -> Option<Instant> {
+        // The scoreboard's pipe estimate governs sends during selective recovery.
         if !self.send_pacing
+            || self.sack_recovery.is_some()
             || self.pending_fast_retransmit
             || self.remote_last_seq == self.local_seq_no + self.tx_buffer.len()
             || self
@@ -4320,7 +4322,7 @@ impl<'a> Socket<'a> {
         }
 
         let (control, ack, window_len) = (repr.control, repr.ack_number, repr.window_len);
-        if paced_bytes != 0 {
+        if paced_bytes != 0 && self.sack_recovery.is_none() {
             self.record_paced_send(cx.now(), paced_bytes);
         }
         if control == TcpControl::Syn && self.rx_window_shift.is_some() {
@@ -9173,6 +9175,61 @@ mod test {
         ack_at(&mut s, 1160, 19);
         assert!(s.timer.is_idle());
         assert_eq!(s.send_queue(), 0);
+    }
+
+    #[test]
+    fn test_pacing_yields_to_sack_recovery_and_resumes_afterwards() {
+        let mut s = socket_sent_six_segments();
+        s.remote_has_sack = true;
+        s.send_slice(b"GGG").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 19,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"GGG",
+            ..RECV_TEMPL
+        }));
+        s.send_slice(b"hhhiii").unwrap();
+        s.set_send_pacing(true);
+        s.next_paced_send = Some(Instant::from_millis(1200));
+        let block = |left, right| Some(((LOCAL_SEQ + left).0 as u32, (LOCAL_SEQ + right).0 as u32));
+        send!(s, time 1080, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            sack_ranges: [block(16usize, 22usize), block(10usize, 13usize), block(4usize, 7usize)],
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+
+        for (offset, payload) in [(1usize, b"aaa"), (7, b"ccc")] {
+            recv!(s, time 1080, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + offset,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &payload[..],
+                ..RECV_TEMPL
+            }));
+        }
+        s.rtte.have_measurement = true;
+        s.rtte.srtt = 80;
+        recv!(s, time 1080, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 22,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"hhh",
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.next_paced_send, Some(Instant::from_millis(1200)));
+        ack_at(&mut s, 1160, 22);
+        assert!(s.sack_recovery.is_none());
+        recv_nothing!(s, time 1199);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(1200))
+        );
+        recv!(s, time 1200, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 25,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"iii",
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
