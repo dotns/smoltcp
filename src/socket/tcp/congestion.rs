@@ -18,6 +18,9 @@ pub(super) trait Controller {
     /// Set the remote window size.
     fn set_remote_window(&mut self, remote_window: usize) {}
 
+    /// Stop exponential growth when measured queueing indicates a bottleneck.
+    fn exit_slow_start(&mut self, window: usize) {}
+
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {}
 
     /// Fired instead of `on_ack` on an ack of new data during fast recovery that does not

@@ -130,6 +130,19 @@ impl<T: Copy + Default> RingBuffer<'_, T> {
         self.read_at = 0;
         true
     }
+
+    pub(crate) fn try_shrink_empty(&mut self, capacity: usize) -> bool {
+        if !self.is_empty() || capacity >= self.capacity() {
+            return false;
+        }
+        let ManagedSlice::Owned(storage) = &mut self.storage else {
+            return false;
+        };
+        storage.truncate(capacity);
+        storage.shrink_to_fit();
+        self.read_at = 0;
+        true
+    }
 }
 
 /// This is the "discrete" ring buffer interface: it operates with single elements,
