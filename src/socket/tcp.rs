@@ -19,6 +19,7 @@ use crate::wire::{
 };
 
 mod congestion;
+mod startup;
 
 macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
@@ -199,8 +200,6 @@ struct RttEstimator {
     // Using u32 instead of Duration to save space (Duration is i64)
     /// Smoothed RTT
     srtt: u32,
-    min_rtt: u32,
-    last_rtt: u32,
     /// RTT variance.
     rttvar: u32,
     /// Retransmission Time-Out
@@ -218,9 +217,7 @@ impl Default for RttEstimator {
     fn default() -> Self {
         Self {
             have_measurement: false,
-            srtt: 0, // ignored, will be overwritten on first measurement.
-            min_rtt: u32::MAX,
-            last_rtt: 0,
+            srtt: 0,   // ignored, will be overwritten on first measurement.
             rttvar: 0, // ignored, will be overwritten on first measurement.
             rto: RTTE_INITIAL_RTO,
             min_rto: RTTE_MIN_RTO,
@@ -257,8 +254,6 @@ impl RttEstimator {
     }
 
     fn sample(&mut self, new_rtt: u32) {
-        self.last_rtt = new_rtt.max(1);
-        self.min_rtt = self.min_rtt.min(self.last_rtt);
         if self.have_measurement {
             // RFC 6298 (2.3) When a subsequent RTT measurement R' is made, a host MUST set (...)
             let diff = (self.srtt as i32 - new_rtt as i32).unsigned_abs();
@@ -548,6 +543,82 @@ struct ReceiveRtt {
     advertised_read: Option<TcpSeqNumber>,
     probe: Option<(Instant, TcpSeqNumber)>,
     estimate: Option<Duration>,
+    syn_sent: Option<Instant>,
+    last_data: Option<Instant>,
+    probe_gap: Duration,
+    candidate_min: Option<Duration>,
+    candidate_count: u8,
+    echo: Option<EchoRtt>,
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+struct EchoRtt {
+    last_echo: u32,
+    since: Instant,
+    minimum: Duration,
+    samples: u8,
+}
+
+impl ReceiveRtt {
+    fn observe_echo(&mut self, now: Instant, echo: u32) {
+        let elapsed = u64::from(Socket::timestamp_clock(now).wrapping_sub(echo));
+        if echo == 0 || !(1..=u64::from(RTTE_MAX_RTO)).contains(&elapsed) {
+            return;
+        }
+        let sample = Duration::from_millis(elapsed);
+        let window = self.echo.get_or_insert(EchoRtt {
+            last_echo: 0,
+            since: now,
+            minimum: sample,
+            samples: 0,
+        });
+        if window.last_echo == echo {
+            return;
+        }
+        window.last_echo = echo;
+        window.minimum = window.minimum.min(sample);
+        window.samples = window.samples.saturating_add(1);
+        if self.estimate.is_none_or(|estimate| sample < estimate) {
+            self.estimate = Some(sample);
+        }
+        if window.samples >= 8 && now - window.since >= Duration::from_secs(1) {
+            self.estimate = Some(window.minimum);
+            window.since = now;
+            window.minimum = Duration::MAX;
+            window.samples = 0;
+        }
+    }
+
+    fn sample(&mut self, sample: Duration, window_bound: bool) {
+        if self.estimate.is_none_or(|estimate| sample <= estimate) {
+            self.estimate = Some(sample);
+            self.candidate_count = 0;
+            self.candidate_min = None;
+        } else if window_bound {
+            // Expire an old minimum only after repeated flights stall at the
+            // credit boundary. Keep the minimum even in that replacement window.
+            let min = self.candidate_min.map_or(sample, |min| min.min(sample));
+            self.candidate_min = Some(min);
+            self.candidate_count += 1;
+            if self.candidate_count == 3 {
+                self.estimate = Some(min);
+                self.candidate_min = None;
+                self.candidate_count = 0;
+            }
+        } else {
+            self.candidate_min = None;
+            self.candidate_count = 0;
+        }
+    }
+}
+
+/// Freeze grants at this edge until the peer spends the old receive capacity.
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+struct ReceiveReclaim {
+    target: usize,
+    edge: TcpSeqNumber,
 }
 
 /// A congestion control algorithm.
@@ -611,11 +682,10 @@ pub struct Socket<'a> {
     /// An override selected in CLOSED state for a growable receive buffer.
     rx_window_shift: Option<u8>,
     rx_rtt: ReceiveRtt,
+    rx_reclaim: Option<ReceiveReclaim>,
     send_pacing: bool,
     next_paced_send: Option<Instant>,
-    pace_round: Option<Instant>,
-    pace_base_at: Option<Instant>,
-    pace_window: usize,
+    startup: startup::Startup,
     /// Whether the last window field of a growable socket came from a SYN or SYN-ACK.
     remote_last_win_unscaled: bool,
     /// The remote window size, relative to local_seq_no
@@ -709,6 +779,8 @@ pub struct Socket<'a> {
 
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
+    receive_timestamps: bool,
+    peer_timestamps: bool,
 
     /// 0 if not seen or timestamp not enabled
     last_remote_tsval: u32,
@@ -777,11 +849,10 @@ impl<'a> Socket<'a> {
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
             rx_window_shift: None,
             rx_rtt: ReceiveRtt::default(),
+            rx_reclaim: None,
             send_pacing: false,
             next_paced_send: None,
-            pace_round: None,
-            pace_base_at: None,
-            pace_window: 0,
+            startup: startup::Startup::default(),
             remote_last_win_unscaled: false,
             remote_win_scale: None,
             remote_has_sack: false,
@@ -817,6 +888,8 @@ impl<'a> Socket<'a> {
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             tsval_generator: None,
+            receive_timestamps: false,
+            peer_timestamps: false,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
 
@@ -835,9 +908,27 @@ impl<'a> Socket<'a> {
         self.tsval_generator = generator;
     }
 
+    /// Offer a monotonic TCP timestamp clock for receive RTT estimation.
+    pub fn set_receive_timestamps(&mut self, enabled: bool) {
+        self.receive_timestamps = enabled;
+    }
+
     /// Return whether TCP Timestamp is enabled.
     pub fn timestamp_enabled(&self) -> bool {
         self.tsval_generator.is_some()
+            || (self.receive_timestamps && (self.peer_timestamps || self.state == State::SynSent))
+    }
+
+    fn timestamp_clock(now: Instant) -> u32 {
+        (now.total_millis() as u32).wrapping_add(1)
+    }
+
+    fn timestamp_repr(&self, now: Instant, echo: u32) -> Option<TcpTimestampRepr> {
+        if self.receive_timestamps && (self.peer_timestamps || self.state == State::SynSent) {
+            Some(TcpTimestampRepr::new(Self::timestamp_clock(now), echo))
+        } else {
+            TcpTimestampRepr::generate_reply_with_tsval(self.tsval_generator, echo)
+        }
     }
 
     /// Set an algorithm for congestion control.
@@ -978,6 +1069,15 @@ impl<'a> Socket<'a> {
     /// allows. Bound the rounding by current free space, so a full ring advertises zero.
     #[inline]
     fn scaled_window(&self) -> u16 {
+        if let Some(reclaim) = &self.rx_reclaim {
+            let next_ack = self.remote_seq_no + self.rx_buffer.len();
+            let edge = reclaim.edge.max(self.remote_seq_no + reclaim.target);
+            let credit = if edge > next_ack { edge - next_ack } else { 0 };
+            // Keep the frozen edge for accepting packets. Flooring individual
+            // advertisements prevents the old edge creeping forward by rounding.
+            return u16::try_from(credit.min(self.rx_buffer.window()) >> self.remote_win_shift)
+                .unwrap_or(u16::MAX);
+        }
         let window = self.rx_buffer.window();
         let mut scaled = window >> self.remote_win_shift;
         if let Some(last_ack) = self.remote_last_ack {
@@ -1008,6 +1108,17 @@ impl<'a> Socket<'a> {
             window
         } else {
             window << self.remote_win_shift
+        }
+    }
+
+    fn advertised_receive_edge(&self) -> Option<TcpSeqNumber> {
+        let edge = self
+            .remote_last_ack
+            .map(|ack| ack + self.last_window_bytes());
+        if let Some(reclaim) = &self.rx_reclaim {
+            Some(edge.map_or(reclaim.edge, |edge| edge.max(reclaim.edge)))
+        } else {
+            edge
         }
     }
 
@@ -1224,10 +1335,10 @@ impl<'a> Socket<'a> {
             .unwrap_or(rx_cap_log2.saturating_sub(16) as u8);
         self.remote_last_win_unscaled = false;
         self.rx_rtt = ReceiveRtt::default();
+        self.rx_reclaim = None;
+        self.peer_timestamps = false;
         self.next_paced_send = None;
-        self.pace_round = None;
-        self.pace_base_at = None;
-        self.pace_window = 0;
+        self.startup = startup::Startup::default();
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.recover = None;
@@ -1575,7 +1686,10 @@ impl<'a> Socket<'a> {
         ack: Option<TcpSeqNumber>,
         window_len: u16,
     ) {
-        if self.rx_window_shift.is_none() || control == TcpControl::Syn {
+        if self.rx_window_shift.is_none()
+            || control == TcpControl::Syn
+            || (self.receive_timestamps && self.peer_timestamps)
+        {
             return;
         }
         let cursor = self.remote_seq_no;
@@ -1594,23 +1708,35 @@ impl<'a> Socket<'a> {
             let edge = last_ack + self.last_window_bytes() + (unit - 1);
             if ack + (usize::from(window_len) << self.remote_win_shift) > edge {
                 self.rx_rtt.probe = Some((now, edge));
+                self.rx_rtt.probe_gap = Duration::ZERO;
             }
         }
     }
 
-    fn observe_receive_credit(&mut self, now: Instant) {
-        if let Some((sent, edge)) = self.rx_rtt.probe
-            && self.remote_seq_no + self.rx_buffer.len() > edge
-        {
+    fn seed_receive_rtt(&mut self, now: Instant) {
+        // After a repeated handshake, the most recent SYN may give a short
+        // sample. Use it only as a conservative floor for receive sizing.
+        if let Some(sent) = self.rx_rtt.syn_sent.take() {
+            self.rx_rtt.estimate = Some(Duration::from_millis((now - sent).total_millis().max(1)));
+        }
+    }
+
+    fn observe_receive_credit(&mut self, now: Instant, before: TcpSeqNumber) {
+        let preceding = self.rx_rtt.last_data.replace(now);
+        if let Some((sent, edge)) = self.rx_rtt.probe {
+            if let Some(at) = preceding {
+                self.rx_rtt.probe_gap = self.rx_rtt.probe_gap.max(now - at.max(sent));
+            }
+            if self.remote_seq_no + self.rx_buffer.len() <= edge {
+                return;
+            }
             self.rx_rtt.probe = None;
-            let sample = (now - sent).total_millis();
-            if (1..=u64::from(RTTE_MAX_RTO)).contains(&sample) {
-                let previous = self
-                    .rx_rtt
-                    .estimate
-                    .map_or(sample, |rtt| rtt.total_millis());
-                self.rx_rtt.estimate =
-                    Some(Duration::from_millis((3 * previous + sample).div_ceil(4)));
+            let sample = now - sent;
+            if (1..=u64::from(RTTE_MAX_RTO)).contains(&sample.total_millis()) {
+                let window_bound = before <= edge
+                    && edge - before <= 2 * self.remote_mss
+                    && self.rx_rtt.probe_gap >= sample / 3;
+                self.rx_rtt.sample(sample, window_bound);
             }
         }
     }
@@ -1620,9 +1746,7 @@ impl<'a> Socket<'a> {
     pub fn set_send_pacing(&mut self, enabled: bool) {
         self.send_pacing = enabled;
         self.next_paced_send = None;
-        self.pace_round = None;
-        self.pace_base_at = None;
-        self.pace_window = 0;
+        self.startup = startup::Startup::default();
     }
 
     fn pacing_deadline(&self, now: Instant) -> Option<Instant> {
@@ -1639,54 +1763,21 @@ impl<'a> Socket<'a> {
         self.next_paced_send.filter(|&at| at > now)
     }
 
-    fn refresh_pacing_baseline(&mut self, now: Instant) {
-        // Allow a new path's delay to become the baseline if pacing has tried
-        // to drain the old path for a sustained interval without seeing it.
-        if !self.queueing_delay() {
-            self.pace_base_at = Some(now);
-        } else if now - *self.pace_base_at.get_or_insert(now) >= Duration::from_secs(10) {
-            self.rtte.min_rtt = self.rtte.last_rtt;
-            self.pace_base_at = Some(now);
-        }
-    }
-
-    fn queueing_delay(&self) -> bool {
-        self.rtte.last_rtt
-            > self
-                .rtte
-                .min_rtt
-                .saturating_add((self.rtte.min_rtt / 8).max(2))
-    }
-
     fn record_paced_send(&mut self, now: Instant, bytes: usize) {
         let Some(rtt) = self.measured_rtt() else {
             return;
         };
-        let cwnd = self.congestion_window();
-        match self.pace_round {
-            None => {
-                self.pace_round = Some(now);
-                self.pace_window = cwnd;
-            }
-            Some(round) if now - round >= rtt => {
-                self.pace_round = Some(now);
-                let step = (self.pace_window / 8).max(1);
-                let next = if self.queueing_delay() {
-                    // Drain the bottleneck before exponentially growing CUBIC
-                    // can fill a shallow queue and lose several segments together.
-                    self.pace_window
-                        .saturating_sub(step)
-                        .max(8 * self.remote_mss)
-                } else {
-                    self.pace_window.saturating_add(step)
-                };
-                self.pace_window = cwnd.min(next);
-            }
-            Some(_) => self.pace_window = self.pace_window.min(cwnd),
-        }
-        let window = self.pace_window.max(bytes) as u64;
-        let observed_rtt = rtt.max(Duration::from_millis(u64::from(self.rtte.last_rtt)));
-        let spacing = (bytes as u64 * observed_rtt.total_micros()).div_ceil(window);
+        let controller = self.congestion_controller.inner();
+        let cwnd = controller.window().max(bytes) as u64;
+        let gain = if controller.in_slow_start() && !self.startup.conservative() {
+            10
+        } else {
+            6
+        };
+        let window = cwnd.saturating_mul(gain);
+        let spacing = (bytes as u64 * rtt.total_micros())
+            .saturating_mul(5)
+            .div_ceil(window);
         // Bound accumulated sending credit to one millisecond of timer coalescing.
         let start = self
             .next_paced_send
@@ -1720,26 +1811,40 @@ impl<'a> Socket<'a> {
         self.tx_buffer.try_shrink_empty(capacity)
     }
 
-    /// Shrink an empty owned receive ring without revoking receive credit.
-    /// A previously advertised open window may keep this ring allocated.
+    /// The target of an in-progress receive ring reclaim.
+    #[cfg(feature = "alloc")]
+    pub fn recv_reclaim_target(&self) -> Option<usize> {
+        self.rx_reclaim.as_ref().map(|reclaim| reclaim.target)
+    }
+
+    /// Restore the whole receive ring as available credit.
+    #[cfg(feature = "alloc")]
+    pub fn cancel_recv_reclaim(&mut self) {
+        self.rx_reclaim = None;
+    }
+
+    /// Reclaim an empty owned receive ring. Limit future grants to `capacity`
+    /// while the peer spends credit already advertised beyond that capacity.
     #[cfg(feature = "alloc")]
     pub fn try_shrink_recv_buffer(&mut self, capacity: usize) -> bool {
-        if !self.assembler.is_empty() {
+        if !self.rx_buffer.is_empty() || !self.assembler.is_empty() {
             return false;
         }
-        let edge = self
-            .remote_last_ack
-            .map_or(self.remote_seq_no, |ack| ack + self.last_window_bytes());
-        let granted = if edge > self.remote_seq_no {
-            edge - self.remote_seq_no
-        } else {
-            0
-        };
-        // Rounded advertisement may be slightly less than the ring. Reclaim at
-        // scale-unit granularity to avoid reallocating for rounding slack.
         let unit = 1usize << self.remote_win_shift;
-        let required = granted.div_ceil(unit).saturating_mul(unit);
-        self.rx_buffer.try_shrink_empty(capacity.max(required))
+        let target = capacity.div_ceil(unit).saturating_mul(unit);
+        if target >= self.recv_capacity() {
+            return false;
+        }
+        let edge = self.advertised_receive_edge().unwrap_or(self.remote_seq_no);
+        if edge > self.remote_seq_no + target {
+            self.rx_reclaim = Some(ReceiveReclaim { target, edge });
+            return false;
+        }
+        if self.rx_buffer.try_shrink_empty(target) {
+            self.rx_reclaim = None;
+            return true;
+        }
+        false
     }
 
     /// Return the maximum number of bytes inside the recv buffer.
@@ -2225,7 +2330,7 @@ impl<'a> Socket<'a> {
         let (mut ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
         reply_repr.timestamp = repr
             .timestamp
-            .and_then(|tcp_ts| tcp_ts.generate_reply(self.tsval_generator));
+            .and_then(|tcp_ts| self.timestamp_repr(now, tcp_ts.tsval));
 
         // From RFC 793:
         // [...] an empty acknowledgment segment containing the current send-sequence number
@@ -2466,10 +2571,10 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = if let Some(last_ack) = self.remote_last_ack {
+        let window_end = if let Some(edge) = self.advertised_receive_edge() {
             // A window rounded up to the scale (see `scaled_window`) may reach past the free
             // buffer space; take only what fits.
-            (last_ack + self.last_window_bytes()).min(window_start + self.rx_buffer.window())
+            edge.min(window_start + self.rx_buffer.window())
         } else {
             window_start
         };
@@ -2759,6 +2864,7 @@ impl<'a> Socket<'a> {
                     self.remote_win_shift = shift;
                 }
                 // Remote doesn't support timestamping, don't do it.
+                self.peer_timestamps = repr.timestamp.is_some();
                 if repr.timestamp.is_none() {
                     self.tsval_generator = None;
                 }
@@ -2768,6 +2874,7 @@ impl<'a> Socket<'a> {
 
             // ACK packets in the SYN-RECEIVED state change it to ESTABLISHED.
             (State::SynReceived, TcpControl::None) => {
+                self.seed_receive_rtt(cx.now());
                 self.set_state(State::Established);
             }
 
@@ -2775,6 +2882,7 @@ impl<'a> Socket<'a> {
             // It's not obvious from RFC 793 that this is permitted, but
             // 7th and 8th steps in the "SEGMENT ARRIVES" event describe this behavior.
             (State::SynReceived, TcpControl::Fin) => {
+                self.seed_receive_rtt(cx.now());
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 self.set_state(State::CloseWait);
@@ -2808,11 +2916,13 @@ impl<'a> Socket<'a> {
                     self.remote_win_shift = 0;
                 }
                 // Remote doesn't support timestamping, don't do it.
+                self.peer_timestamps = repr.timestamp.is_some();
                 if repr.timestamp.is_none() {
                     self.tsval_generator = None;
                 }
 
                 if repr.ack_number.is_some() {
+                    self.seed_receive_rtt(cx.now());
                     self.set_state(State::Established);
                 } else {
                     self.set_state(State::SynReceived);
@@ -3082,25 +3192,29 @@ impl<'a> Socket<'a> {
                     self.local_rx_last_ack = Some(ack_number);
 
                     // Notify of fresh ACK
-                    let sampling = self.rtte.timestamp.is_some();
                     self.rtte.on_ack(cx.now(), ack_number);
-                    if self.send_pacing && ack_len != 0 && sampling && self.rtte.timestamp.is_none()
+                    let growth = if self.send_pacing
+                        && ack_len > 0
+                        && self.congestion_controller.inner().in_initial_slow_start()
                     {
-                        self.refresh_pacing_baseline(cx.now());
-                    }
-
-                    if self.send_pacing
-                        && ack_len != 0
-                        && self.rtte.have_measurement
-                        && self.congestion_window() >= 16 * self.remote_mss
-                        && self.queueing_delay()
-                    {
-                        let mtu_floor = self.remote_mss * 4;
-                        let window = self.pace_window.max(mtu_floor);
-                        self.congestion_controller
-                            .inner_mut()
-                            .exit_slow_start(window);
-                    }
+                        let outcome = self.startup.ack(ack_number, self.remote_last_seq, cx.now());
+                        if outcome.finished {
+                            self.congestion_controller.inner_mut().exit_slow_start();
+                            self.startup = startup::Startup::default();
+                            ack_len
+                        } else if self.startup.conservative() {
+                            if let Some(cap) = outcome.cap {
+                                self.congestion_controller
+                                    .inner_mut()
+                                    .cap_startup_window(cap.saturating_add(4 * self.remote_mss));
+                            }
+                            ack_len.div_ceil(4)
+                        } else {
+                            ack_len
+                        }
+                    } else {
+                        ack_len
+                    };
                     match self.recover {
                         // RFC 6582 3.2 (5): a partial ACK keeps fast recovery going and
                         // retransmits the first unacknowledged segment (below, once the
@@ -3124,7 +3238,7 @@ impl<'a> Socket<'a> {
                             let new_flight_size = self.flight_size().saturating_sub(ack_len);
                             self.congestion_controller.inner_mut().on_ack(
                                 cx.now(),
-                                ack_len,
+                                growth,
                                 new_flight_size,
                                 &self.rtte,
                             );
@@ -3239,7 +3353,13 @@ impl<'a> Socket<'a> {
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
             if self.rx_window_shift.is_some() {
-                self.observe_receive_credit(cx.now());
+                if self.receive_timestamps && self.peer_timestamps {
+                    if let Some(timestamp) = repr.timestamp {
+                        self.rx_rtt.observe_echo(cx.now(), timestamp.tsecr);
+                    }
+                } else {
+                    self.observe_receive_credit(cx.now(), window_start);
+                }
             }
 
             // There's new data in rx_buffer, notify waiting task if any.
@@ -3311,11 +3431,7 @@ impl<'a> Socket<'a> {
         };
 
         // The effective max segment size, taking into account the options and the local and remote limits.
-        let options_len = if self.tsval_generator.is_some() {
-            12
-        } else {
-            0
-        };
+        let options_len = if self.timestamp_enabled() { 12 } else { 0 };
 
         let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
         let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
@@ -3688,10 +3804,7 @@ impl<'a> Socket<'a> {
             max_seg_size: None,
             sack_permitted: false,
             sack_ranges: [None, None, None],
-            timestamp: TcpTimestampRepr::generate_reply_with_tsval(
-                self.tsval_generator,
-                self.last_remote_tsval,
-            ),
+            timestamp: self.timestamp_repr(cx.now(), self.last_remote_tsval),
             payload: &[],
         };
 
@@ -3967,6 +4080,18 @@ impl<'a> Socket<'a> {
             0
         };
 
+        if self.send_pacing
+            && !repr.payload.is_empty()
+            && self.congestion_controller.inner().in_initial_slow_start()
+        {
+            if paced_bytes != 0 {
+                self.startup
+                    .sent(repr.seq_number + repr.segment_len(), cx.now());
+            } else {
+                self.startup.retransmit();
+            }
+        }
+
         // We've sent a packet successfully, so we can update the internal state now.
         // Use max() so a fast-retransmit segment (whose seq_number is local_seq_no, well
         // behind the current frontier) doesn't rewind the tracked "highest sent" sequence.
@@ -4013,6 +4138,9 @@ impl<'a> Socket<'a> {
         let (control, ack, window_len) = (repr.control, repr.ack_number, repr.window_len);
         if paced_bytes != 0 {
             self.record_paced_send(cx.now(), paced_bytes);
+        }
+        if control == TcpControl::Syn && self.rx_window_shift.is_some() {
+            self.rx_rtt.syn_sent = Some(cx.now());
         }
         self.record_receive_credit(cx.now(), control, ack, window_len);
         self.remote_last_ack = ack;
@@ -5959,6 +6087,45 @@ mod test {
         s.remote_last_win = 6;
         assert_eq!(s.scaled_window(), 6);
         s
+    }
+
+    #[test]
+    fn test_receive_reclaim_honors_previously_advertised_credit() {
+        let mut s = socket_established_with_buffer_sizes(64, 512);
+        let start = s.remote_seq_no;
+        assert!(!s.try_shrink_recv_buffer(128));
+        assert_eq!(s.recv_reclaim_target(), Some(128));
+        assert_eq!(s.scaled_window(), 512);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: start,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[1; 256],
+                ..SEND_TEMPL
+            }
+        );
+        let mut first = [0; 256];
+        assert_eq!(s.recv_slice(&mut first), Ok(256));
+        assert_eq!(first, [1; 256]);
+        assert!(!s.try_shrink_recv_buffer(128));
+        assert_eq!(s.scaled_window(), 256);
+
+        send!(
+            s,
+            TcpRepr {
+                seq_number: start + 256,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &[2; 192],
+                ..SEND_TEMPL
+            }
+        );
+        let mut second = [0; 192];
+        assert_eq!(s.recv_slice(&mut second), Ok(192));
+        assert_eq!(second, [2; 192]);
+        assert!(s.try_shrink_recv_buffer(128));
+        assert_eq!(s.recv_capacity(), 128);
+        assert_eq!(s.recv_reclaim_target(), None);
     }
 
     #[test]

@@ -40,6 +40,22 @@ impl Controller for Reno {
         self.cwnd
     }
 
+    fn in_slow_start(&self) -> bool {
+        self.cwnd < self.ssthresh
+    }
+
+    fn in_initial_slow_start(&self) -> bool {
+        self.ssthresh == usize::MAX
+    }
+
+    fn cap_startup_window(&mut self, cap: usize) {
+        self.cwnd = self.cwnd.min(cap).max(self.mss);
+    }
+
+    fn exit_slow_start(&mut self) {
+        self.ssthresh = self.cwnd;
+    }
+
     fn on_ack(&mut self, _now: Instant, len: usize, _in_flight: usize, _rtt: &RttEstimator) {
         // RFC 5681 only acts on ACKs of new data. The socket also notifies us
         // of accepted segments that acknowledge nothing (window updates, data

@@ -104,11 +104,20 @@ impl Controller for Cubic {
         self.cwnd
     }
 
-    fn exit_slow_start(&mut self, window: usize) {
-        if self.cwnd < self.ssthresh {
-            self.cwnd = self.cwnd.min(window).max(self.mss);
-            self.ssthresh = self.cwnd;
-        }
+    fn in_slow_start(&self) -> bool {
+        self.cwnd < self.ssthresh
+    }
+
+    fn in_initial_slow_start(&self) -> bool {
+        self.ssthresh == usize::MAX
+    }
+
+    fn cap_startup_window(&mut self, cap: usize) {
+        self.cwnd = self.cwnd.min(cap).max(self.mss);
+    }
+
+    fn exit_slow_start(&mut self) {
+        self.ssthresh = self.cwnd;
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
