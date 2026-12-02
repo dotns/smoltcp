@@ -111,6 +111,27 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     }
 }
 
+#[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+impl<T: Copy + Default> RingBuffer<'_, T> {
+    /// Grow owned storage, preserving offsets from the read cursor even in the
+    /// unallocated part of the ring (which TCP uses for out-of-order data).
+    pub(crate) fn try_grow(&mut self, capacity: usize) -> bool {
+        if capacity <= self.capacity() {
+            return false;
+        }
+        let ManagedSlice::Owned(storage) = &mut self.storage else {
+            return false;
+        };
+        if storage.try_reserve_exact(capacity - storage.len()).is_err() {
+            return false;
+        }
+        storage.rotate_left(self.read_at);
+        storage.resize(capacity, T::default());
+        self.read_at = 0;
+        true
+    }
+}
+
 /// This is the "discrete" ring buffer interface: it operates with single elements,
 /// and boundary conditions (empty/full) are errors.
 impl<'a, T: 'a> RingBuffer<'a, T> {
@@ -410,6 +431,26 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    #[test]
+    fn test_grow_keeps_wrapped_and_out_of_order_bytes() {
+        let mut ring = RingBuffer::new(vec![0; 8]);
+        assert_eq!(ring.enqueue_slice(&[1, 2, 3, 4, 5, 6, 7]), 7);
+        let mut discard = [0; 5];
+        assert_eq!(ring.dequeue_slice(&mut discard), 5);
+        assert_eq!(ring.enqueue_slice(&[8, 9]), 2);
+        assert_eq!(ring.write_unallocated(2, &[12, 13]), 2);
+
+        assert!(ring.try_grow(16));
+        assert_eq!(ring.capacity(), 16);
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.write_unallocated(0, &[10, 11]), 2);
+        ring.enqueue_unallocated(4);
+        let mut bytes = [0; 8];
+        assert_eq!(ring.dequeue_slice(&mut bytes), 8);
+        assert_eq!(bytes, [6, 7, 8, 9, 10, 11, 12, 13]);
+    }
 
     #[test]
     fn test_buffer_length_changes() {

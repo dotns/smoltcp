@@ -593,6 +593,10 @@ pub struct Socket<'a> {
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
+    /// An override selected in CLOSED state for a growable receive buffer.
+    rx_window_shift: Option<u8>,
+    /// Whether the last window field of a growable socket came from a SYN or SYN-ACK.
+    remote_last_win_unscaled: bool,
     /// The remote window size, relative to local_seq_no
     /// I.e. we're allowed to send octets until local_seq_no+remote_win_len
     remote_win_len: usize,
@@ -750,6 +754,8 @@ impl<'a> Socket<'a> {
             remote_last_win: 0,
             remote_win_len: 0,
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
+            rx_window_shift: None,
+            remote_last_win_unscaled: false,
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
@@ -943,19 +949,23 @@ impl<'a> Socket<'a> {
     /// The right edge of the window (ACK + window) never moves left of the last advertised one
     /// (RFC 9293 3.8.6, RFC 7323 2.4). Rounding the free buffer space down to the window scale
     /// does that whenever the ACK moved by other than a multiple of the scale unit, down to a
-    /// zero window while the remote still has data in flight towards the edge. In that case the
-    /// free space is rounded up instead. The window then reaches less than one scale unit past
-    /// the buffer, and `process` only accepts what fits. A remote that fills the unit closes
-    /// the window with its SND.NXT past RCV.NXT; `process` still takes the ACKs it sends then.
+    /// zero window while the remote still has data in flight towards the edge. For a growable
+    /// buffer, round up the distance to the actual last edge, accounting for an unscaled SYN-ACK
+    /// or SYN and any previous rounding. This may advertise past the buffer; `process` clips incoming
+    /// data to available space while still processing acknowledgments.
     #[inline]
     fn scaled_window(&self) -> u16 {
         let window = self.rx_buffer.window();
         let mut scaled = window >> self.remote_win_shift;
         if let Some(last_ack) = self.remote_last_ack {
-            let last_edge = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
+            let last_edge = last_ack + self.last_window_bytes();
             let next_ack = self.remote_seq_no + self.rx_buffer.len();
             if next_ack + (scaled << self.remote_win_shift) < last_edge {
-                scaled = window.div_ceil(1 << self.remote_win_shift);
+                scaled = if self.rx_window_shift.is_some() {
+                    (last_edge - next_ack).div_ceil(1 << self.remote_win_shift)
+                } else {
+                    window.div_ceil(1 << self.remote_win_shift)
+                };
             }
         }
         u16::try_from(scaled).unwrap_or(u16::MAX)
@@ -973,6 +983,15 @@ impl<'a> Socket<'a> {
         }
     }
 
+    fn last_window_bytes(&self) -> usize {
+        let window = usize::from(self.remote_last_win);
+        if self.remote_last_win_unscaled {
+            window
+        } else {
+            window << self.remote_win_shift
+        }
+    }
+
     /// Return the last window field value, including scaling according to RFC 1323.
     ///
     /// Used in internal calculations as well as packet generation.
@@ -986,7 +1005,7 @@ impl<'a> Socket<'a> {
         let last_ack = self.remote_last_ack?;
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
-        let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
+        let last_win = self.last_window_bytes();
         let last_win_adjusted = last_win.saturating_sub(next_ack - last_ack);
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
@@ -1181,7 +1200,10 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = self
+            .rx_window_shift
+            .unwrap_or(rx_cap_log2.saturating_sub(16) as u8);
+        self.remote_last_win_unscaled = false;
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.recover = None;
@@ -1491,6 +1513,45 @@ impl<'a> Socket<'a> {
         }
 
         !self.tx_buffer.is_full()
+    }
+
+    /// Choose the receive window scale for a future buffer capacity. Call before
+    /// listen or connect; returns false once the socket is in use.
+    pub fn set_receive_window_scale_for(&mut self, capacity: usize) -> bool {
+        if self.state != State::Closed || self.tuple.is_some() {
+            return false;
+        }
+        let bits = usize::BITS - capacity.max(self.recv_capacity()).leading_zeros();
+        let shift = bits.saturating_sub(16).min(14) as u8;
+        self.rx_window_shift = Some(shift);
+        self.remote_win_shift = shift;
+        true
+    }
+
+    /// The measured smoothed round-trip time, if available.
+    pub fn measured_rtt(&self) -> Option<Duration> {
+        self.rtte
+            .have_measurement
+            .then(|| Duration::from_millis(u64::from(self.rtte.srtt.max(1))))
+    }
+
+    /// The congestion controller's current send window in bytes.
+    pub fn congestion_window(&self) -> usize {
+        self.congestion_controller.inner().window()
+    }
+
+    /// Grow an owned receive buffer without changing the negotiated scale or moving
+    /// buffered TCP bytes in sequence space.
+    #[cfg(feature = "alloc")]
+    pub fn try_grow_recv_buffer(&mut self, capacity: usize) -> bool {
+        let max = usize::from(u16::MAX).saturating_mul(1 << self.remote_win_shift);
+        self.rx_buffer.try_grow(capacity.min(max))
+    }
+
+    /// Grow an owned send buffer, preserving unacknowledged and unsent bytes.
+    #[cfg(feature = "alloc")]
+    pub fn try_grow_send_buffer(&mut self, capacity: usize) -> bool {
+        self.tx_buffer.try_grow(capacity)
     }
 
     /// Return the maximum number of bytes inside the recv buffer.
@@ -1987,6 +2048,7 @@ impl<'a> Socket<'a> {
         reply_repr.window_len = self.scaled_window();
         self.remote_last_ack = reply_repr.ack_number;
         self.remote_last_win = reply_repr.window_len;
+        self.remote_last_win_unscaled = false;
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
@@ -2208,8 +2270,7 @@ impl<'a> Socket<'a> {
         let window_end = if let Some(last_ack) = self.remote_last_ack {
             // A window rounded up to the scale (see `scaled_window`) may reach past the free
             // buffer space; take only what fits.
-            (last_ack + ((self.remote_last_win as usize) << self.remote_win_shift))
-                .min(window_start + self.rx_buffer.window())
+            (last_ack + self.last_window_bytes()).min(window_start + self.rx_buffer.window())
         } else {
             window_start
         };
@@ -2494,6 +2555,8 @@ impl<'a> Socket<'a> {
                 // Remote doesn't support window scaling, don't do it.
                 if self.remote_win_scale.is_none() {
                     self.remote_win_shift = 0;
+                } else if let Some(shift) = self.rx_window_shift {
+                    self.remote_win_shift = shift;
                 }
                 // Remote doesn't support timestamping, don't do it.
                 if repr.timestamp.is_none() {
@@ -3687,6 +3750,8 @@ impl<'a> Socket<'a> {
         }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
+        self.remote_last_win_unscaled =
+            self.rx_window_shift.is_some() && repr.control == TcpControl::Syn;
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -5644,6 +5709,95 @@ mod test {
         s.remote_last_win = 6;
         assert_eq!(s.scaled_window(), 6);
         s
+    }
+
+    #[test]
+    fn test_growable_receive_window_keeps_syn_ack_edge_and_scale() {
+        let mut s = socket_with_buffer_sizes(64, 65_536);
+        assert!(s.set_receive_window_scale_for(2_500_000));
+        s.reset();
+        assert_eq!(s.remote_win_shift, 6);
+        s.state = State::SynReceived;
+        s.tuple = Some(TUPLE);
+        s.local_seq_no = LOCAL_SEQ;
+        s.remote_seq_no = REMOTE_SEQ + 1;
+        s.remote_last_seq = LOCAL_SEQ;
+        s.remote_win_len = 256;
+        s.remote_win_scale = Some(0);
+
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 65_535,
+                window_scale: Some(6),
+                max_seg_size: Some(BASE_MSS),
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.last_window_bytes(), 65_535);
+        assert!(s.try_grow_recv_buffer(128 * 1024));
+        assert_eq!(s.remote_win_shift, 6);
+        assert_eq!(s.scaled_window(), 2048);
+
+        // With previous rounding, rounding only the free space could move the edge left.
+        s.remote_last_win_unscaled = false;
+        s.remote_last_win = 2049;
+        s.rx_buffer.enqueue_slice(&[0; 3]);
+        let ack = s.remote_seq_no + s.recv_queue();
+        assert!(ack + (usize::from(s.scaled_window()) << 6) >= REMOTE_SEQ + 1 + 2049 * 64);
+    }
+
+    #[test]
+    fn test_growable_receive_window_does_not_scale_its_own_syn() {
+        let mut s = socket_with_buffer_sizes(64, 65_536);
+        assert!(s.set_receive_window_scale_for(2_500_000));
+        s.socket
+            .connect(&mut s.cx, REMOTE_END, LOCAL_END.port)
+            .unwrap();
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: LOCAL_SEQ,
+                ack_number: None,
+                window_len: 65_535,
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(6),
+                sack_permitted: true,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: Some(LOCAL_SEQ + 1),
+                max_seg_size: Some(BASE_MSS),
+                window_scale: Some(6),
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: 1024,
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_growable_receive_window_respects_peer_without_scaling() {
+        let mut s = socket_established_with_buffer_sizes(64, 32 * 1024);
+        assert!(!s.set_receive_window_scale_for(2_500_000));
+        assert!(s.try_grow_recv_buffer(2_500_000));
+        assert_eq!(s.recv_capacity(), 65_535);
     }
 
     #[test]
