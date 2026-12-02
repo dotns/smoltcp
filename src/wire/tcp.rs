@@ -1388,6 +1388,26 @@ mod test {
     }
 
     #[test]
+    fn test_sack_option_at_sequence_wrap_and_wire_limit() {
+        let ranges = TcpOption::SackRange([
+            Some((0xffff_ff00, 0x100)),
+            Some((0x200, 0x300)),
+            Some((0x400, 0x500)),
+        ]);
+        let mut buffer = [0u8; 34];
+        ranges.emit(&mut buffer);
+        assert_eq!(TcpOption::parse(&buffer[..26]), Ok((&[][..], ranges)));
+        assert_eq!(TcpOption::parse(&buffer[..25]), Err(Error));
+
+        // A peer without timestamps can send four blocks. Preserve the first three.
+        buffer[1] = 34;
+        buffer[26..].copy_from_slice(&[0, 0, 6, 0, 0, 0, 7, 0]);
+        assert_eq!(TcpOption::parse(&buffer), Ok((&[][..], ranges)));
+        assert_eq!(TcpOption::parse(&[5, 3, 0]), Err(Error));
+        assert_eq!(TcpOption::parse(&[4, 3, 0]), Err(Error));
+    }
+
+    #[test]
     fn test_tcp_options() {
         assert_option_parses!(TcpOption::EndOfList, &[0x00]);
         assert_option_parses!(TcpOption::NoOperation, &[0x01]);

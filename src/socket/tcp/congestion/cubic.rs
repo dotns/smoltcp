@@ -270,6 +270,13 @@ impl Controller for Cubic {
         }
     }
 
+    fn on_sack_loss(&mut self, now: Instant, in_flight: usize) {
+        // Cumulatively unacknowledged data can exceed cwnd after pipe-limited
+        // recovery. A new congestion event must still reduce the window.
+        self.on_loss(now, in_flight.min(self.cwnd));
+        self.cwnd = self.ssthresh.min(self.rwnd).max(self.mss);
+    }
+
     fn on_loss_confirmed(&mut self) {
         self.prior = None;
     }
@@ -395,6 +402,16 @@ mod test {
 
     fn rtte() -> RttEstimator {
         RttEstimator::default()
+    }
+
+    #[test]
+    fn selective_loss_reduces_even_when_outstanding_data_exceeds_cwnd() {
+        let mut controller = Cubic::new();
+        controller.cwnd = 32 * controller.mss;
+        let before = controller.cwnd;
+        controller.on_sack_loss(Instant::ZERO, before * 3);
+        assert_eq!(controller.window(), (before as f64 * (BETA_CUBIC)) as usize);
+        assert_eq!(controller.window(), controller.ssthresh);
     }
 
     #[test]

@@ -46,6 +46,10 @@ pub(super) trait Controller {
     /// Fired after an inferred loss via three duplicate acks.
     fn on_loss(&mut self, now: Instant, in_flight: usize) {}
 
+    /// Enter selective recovery with an uninflated congestion window. The
+    /// scoreboard accounts for data removed from the network by duplicate ACKs.
+    fn on_sack_loss(&mut self, now: Instant, in_flight: usize) {}
+
     /// Fired when the losses reported by `on_loss` since the last `on_loss_confirmed`
     /// turned out not to be any: every retransmission since was reported as a duplicate
     /// by the remote (RFC 2883). The window as it was before the first of them is
