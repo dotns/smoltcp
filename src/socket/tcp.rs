@@ -9663,6 +9663,236 @@ mod test {
     }
 
     #[test]
+    fn test_sack_ignores_hostile_blocks_in_a_real_ack() {
+        let mut s = socket_sent_six_segments();
+        s.remote_has_sack = true;
+        let raw = |left: TcpSeqNumber, right: TcpSeqNumber| Some((left.0 as u32, right.0 as u32));
+        for ranges in [
+            // Beyond SND.NXT, straddling SND.NXT, and inverted.
+            [
+                raw(LOCAL_SEQ + 20, LOCAL_SEQ + 26),
+                raw(LOCAL_SEQ + 16, LOCAL_SEQ + 22),
+                raw(LOCAL_SEQ + 13, LOCAL_SEQ + 7),
+            ],
+            // Below SND.UNA, empty, and wrapping around the sequence space.
+            [
+                raw(LOCAL_SEQ - 100, LOCAL_SEQ - 50),
+                raw(LOCAL_SEQ + 7, LOCAL_SEQ + 7),
+                raw(
+                    LOCAL_SEQ + 7,
+                    TcpSeqNumber((LOCAL_SEQ + 7).0.wrapping_add(i32::MIN)),
+                ),
+            ],
+        ] {
+            let reply = send(
+                &mut s,
+                Instant::from_millis(1080),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    sack_ranges: ranges,
+                    ..SEND_TEMPL
+                },
+            );
+            assert_eq!(reply, None);
+        }
+        assert!(s.sack.is_empty());
+        assert_eq!(s.sack_dup_acks, 0);
+        assert!(s.sack_recovery.is_none());
+        assert!(sent_at(&mut s, 1080).is_empty());
+
+        // The scoreboard still takes valid blocks.
+        report_three_sack_blocks(&mut s, 1081);
+        assert!(s.sack_recovery.is_some());
+    }
+
+    #[test]
+    fn test_sack_rescue_straddles_the_transmit_ring_boundary() {
+        let mut s = socket_established_with_buffer_sizes(22, 64);
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+        s.send_slice(b"wwwxxx").unwrap();
+        assert_eq!(sent_at(&mut s, 1000).len(), 2);
+        ack_at(&mut s, 1010, 4);
+        // The ring holds `xxx` from offset 3. The last segment wraps: `F` is the last
+        // octet of the ring, `FF` the first two, and they are sent as two segments.
+        s.send_slice(b"aaaBBBcccDDDeeeFFF").unwrap();
+        assert_eq!(s.tx_buffer.len(), 21);
+        let sent = sent_at(&mut s, 1010);
+        assert_eq!(sent.len(), 7);
+        assert_eq!(sent[5], (22, b"F".to_vec()));
+        assert_eq!(sent[6], (23, b"FF".to_vec()));
+        ack_at(&mut s, 1020, 7);
+
+        // `aaa` is lost, and the remote holds the next three segments.
+        sack_at(&mut s, 1030, 7, &[(10, 19)]);
+        assert!(s.sack_recovery.is_some());
+        assert_eq!(sent_at(&mut s, 1030), [(7, b"aaa".to_vec())]);
+        // Its retransmission arrives. Nothing is known about the tail: the rescue
+        // retransmission resends its last octets, from the far side of the ring
+        // boundary, once.
+        ack_at(&mut s, 1040, 19);
+        assert_eq!(sent_at(&mut s, 1040), [(23, b"FF".to_vec())]);
+        assert!(sent_at(&mut s, 1041).is_empty());
+        ack_at(&mut s, 1050, 25);
+        assert!(s.sack_recovery.is_none());
+        assert!(s.timer.is_idle());
+    }
+
+    #[cfg(any(feature = "socket-tcp-reno", feature = "socket-tcp-cubic"))]
+    fn sack_reenters_after_exit(controller: CongestionControl, first: usize, second: usize) {
+        let payload: Vec<u8> = (0..60).map(|i| b'a' + i / 3).collect();
+        let mut s = socket_with_rtt_measurement();
+        s.remote_has_sack = true;
+        s.set_congestion_control(controller);
+        s.congestion_controller.inner_mut().set_mss(3);
+        s.send_slice(&payload).unwrap();
+        assert_eq!(sent_at(&mut s, 1000).len(), 20);
+
+        sack_at(&mut s, 1010, 4, &[(7, 19)]);
+        assert!(s.sack_recovery.is_some());
+        assert_eq!(s.congestion_controller.inner().window(), first);
+        // Further reports in the same recovery do not reduce the window again.
+        sack_at(&mut s, 1011, 4, &[(7, 22)]);
+        sack_at(&mut s, 1012, 4, &[(7, 25)]);
+        assert_eq!(s.congestion_controller.inner().window(), first);
+        sent_at(&mut s, 1012);
+        ack_at(&mut s, 1020, 64);
+        assert!(s.sack_recovery.is_none());
+        assert!(s.recover.is_none());
+        assert_eq!(s.congestion_controller.inner().window(), first);
+
+        // A loss among the data sent after recovery is a new congestion event.
+        s.send_slice(&payload[..30]).unwrap();
+        assert_eq!(sent_at(&mut s, 1020).len(), 10);
+        sack_at(&mut s, 1030, 64, &[(67, 79)]);
+        assert!(s.sack_recovery.is_some());
+        assert_eq!(s.recover, Some(LOCAL_SEQ + 94));
+        assert_eq!(s.congestion_controller.inner().window(), second);
+        sack_at(&mut s, 1031, 64, &[(67, 82)]);
+        assert_eq!(s.congestion_controller.inner().window(), second);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_sack_reenters_after_exit_with_one_reduction_per_event_reno() {
+        sack_reenters_after_exit(CongestionControl::Reno, 30, 15);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_sack_reenters_after_exit_with_one_reduction_per_event_cubic() {
+        sack_reenters_after_exit(CongestionControl::Cubic, 42, 21);
+    }
+
+    #[test]
+    fn test_sack_blocks_and_timestamps_agree_on_the_segment_size() {
+        let mut s = socket_established_with_buffer_sizes(4096, 64);
+        s.set_congestion_control(CongestionControl::None);
+        s.remote_has_sack = true;
+        s.set_tsval_generator(Some(|| 1));
+        s.remote_mss = 65535;
+        // Three out-of-order ranges for the SACK option.
+        for offset in [2usize, 6, 10] {
+            send(
+                &mut s,
+                Instant::from_millis(0),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + offset,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: b"x",
+                    ..SEND_TEMPL
+                },
+            );
+        }
+        assert_eq!(s.assembler.iter_data().count(), 3);
+        s.remote_win_len = 4096;
+        assert!(s.nagle);
+
+        let data = [b'y'; 4096];
+        s.send_slice(&data).unwrap();
+        let mut sizes = Vec::new();
+        s.cx.set_now(Instant::from_millis(0));
+        for _ in 0..2 {
+            let mut sent = false;
+            s.socket
+                .dispatch(&mut s.cx, |cx, _, (ip_repr, repr)| {
+                    // Timestamps (10 octets) and three blocks (26 octets) fill the
+                    // option space, and the segment fills the MTU.
+                    assert!(repr.sack_ranges.iter().all(Option::is_some));
+                    assert!(repr.timestamp.is_some());
+                    assert_eq!(repr.header_len(), TCP_HEADER_LEN + 36);
+                    assert_eq!(ip_repr.header_len() + repr.buffer_len(), cx.ip_mtu());
+                    sizes.push(repr.payload.len());
+                    sent = true;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert!(sent);
+        }
+        assert_eq!(sizes[0], sizes[1]);
+        // With one full segment in flight, Nagle holds a short one but not a full one:
+        // the size `seq_to_transmit` expects is the size `dispatch` sends.
+        let left = s.tx_buffer.len() - s.flight_size();
+        assert!(left < sizes[0]);
+        s.tx_buffer.clear();
+        s.remote_last_seq = s.local_seq_no;
+        s.send_slice(&data[..2 * sizes[0] - 1]).unwrap();
+        let first = sent_at(&mut s, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1.len(), sizes[0]);
+        s.send_slice(&data[..1]).unwrap();
+        let second = sent_at(&mut s, 2);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].1.len(), sizes[0]);
+    }
+
+    #[test]
+    fn test_sack_recovery_waits_out_a_zero_window() {
+        let mut s = socket_sent_six_segments();
+        s.remote_has_sack = true;
+        report_three_sack_blocks(&mut s, 1080);
+        assert_eq!(sent_at(&mut s, 1080).len(), 3);
+        // The remote closes its window during recovery: nothing may be sent, not even a
+        // retransmission, and the socket does not spin.
+        send!(s, time 1090, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 0,
+            sack_ranges: [
+                Some(((LOCAL_SEQ + 16).0 as u32, (LOCAL_SEQ + 19).0 as u32)),
+                Some(((LOCAL_SEQ + 10).0 as u32, (LOCAL_SEQ + 13).0 as u32)),
+                Some(((LOCAL_SEQ + 4).0 as u32, (LOCAL_SEQ + 7).0 as u32)),
+            ],
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.remote_win_len, 0);
+        assert!(s.sack_recovery.is_some());
+        assert!(sent_at(&mut s, 1091).is_empty());
+        assert_ne!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+
+        // The retransmission timeout ends recovery and forgets the scoreboard.
+        let PollAt::Time(rto) = s.socket.poll_at(&mut s.cx) else {
+            panic!("no timer is armed");
+        };
+        let rto = rto.total_millis();
+        assert!(sent_at(&mut s, rto).len() <= 1);
+        assert!(s.sack_recovery.is_none());
+        assert!(s.sack.is_empty());
+
+        // Once the window opens, the data is sent again from SND.UNA.
+        send!(s, time rto + 10, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len: 256,
+            ..SEND_TEMPL
+        });
+        let resent = sent_at(&mut s, rto + 10);
+        assert_eq!(resent.first().map(|(offset, _)| *offset), Some(1));
+    }
+
+    #[test]
     fn test_new_reno_partial_acks_recover_every_loss_of_a_window() {
         let mut s = socket_sent_six_segments();
 
