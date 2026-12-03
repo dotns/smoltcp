@@ -1,4 +1,5 @@
-//! Selective acknowledgment scoreboard and loss recovery (RFC 6675).
+//! Selective acknowledgment scoreboard and loss recovery (RFC 6675), with the
+//! sending rate in recovery set by proportional rate reduction (RFC 9937).
 
 use core::ops::Range;
 
@@ -23,19 +24,91 @@ pub(super) struct Recovery {
     high_rxt: Option<Seq>,
     rescue_rxt: Seq,
     rescue: Option<Block>,
+    /// The data outstanding and not selectively acknowledged before the ACK that
+    /// started recovery (RecoverFS).
+    recover_fs: usize,
+    /// The data the remote reported as delivered since recovery started.
+    prr_delivered: usize,
+    /// The data sent since recovery started.
+    prr_out: usize,
+    /// The congestion window for the sends that the last ACK of delivered data allows.
+    cwnd: usize,
 }
 
 impl Recovery {
-    pub(super) fn new(una: Seq) -> Self {
+    /// `outstanding` is the data sent and neither cumulatively nor selectively
+    /// acknowledged once the ACK that starts recovery is processed, and `delivered`
+    /// the data that ACK reported as delivered.
+    pub(super) fn new(una: Seq, outstanding: usize, delivered: usize) -> Self {
         Self {
             high_rxt: None,
             rescue_rxt: una,
             rescue: None,
+            recover_fs: outstanding + delivered,
+            prr_delivered: 0,
+            prr_out: 0,
+            cwnd: 0,
         }
+    }
+
+    /// The congestion window that bounds `pipe` until the next ACK of delivered data.
+    pub(super) fn cwnd(&self) -> usize {
+        self.cwnd
+    }
+
+    /// Proportional rate reduction (RFC 9937 section 6.2) for an ACK that reported
+    /// `delivered` octets as delivered, cumulatively or selectively. `safe` means that
+    /// the ACK advanced SND.UNA and reported no further loss. The window shrinks
+    /// toward `ssthresh` in proportion to the data delivered while `pipe` exceeds it,
+    /// and otherwise grows back by at most the data delivered plus one segment per ACK,
+    /// so a burst loss does not release the whole reduced window at once.
+    pub(super) fn on_delivered(
+        &mut self,
+        delivered: usize,
+        safe: bool,
+        pipe: usize,
+        ssthresh: usize,
+        mss: usize,
+    ) {
+        if ssthresh == usize::MAX {
+            // Without congestion control there is no reduction to spread out.
+            self.cwnd = usize::MAX;
+            return;
+        }
+        if delivered == 0 && self.prr_out > 0 {
+            return;
+        }
+        self.prr_delivered = self.prr_delivered.saturating_add(delivered);
+        let mut send = if pipe > ssthresh {
+            let target = (self.prr_delivered as u128 * ssthresh as u128)
+                .div_ceil(self.recover_fs.max(1) as u128);
+            usize::try_from(target)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(self.prr_out)
+        } else {
+            let mut send = self
+                .prr_delivered
+                .saturating_sub(self.prr_out)
+                .max(delivered);
+            if safe {
+                send = send.saturating_add(mss);
+            }
+            send.min(ssthresh - pipe)
+        };
+        if self.prr_out == 0 && send == 0 {
+            // The first retransmission of an episode always goes out.
+            send = mss;
+        }
+        self.cwnd = pipe.saturating_add(send);
     }
 
     pub(super) fn needs_first_segment(&self) -> bool {
         self.high_rxt.is_none()
+    }
+
+    /// Every segment sent in recovery, new data included, counts toward `prr_out`.
+    pub(super) fn on_sent(&mut self, len: usize) {
+        self.prr_out = self.prr_out.saturating_add(len);
     }
 
     pub(super) fn sent(&mut self, start: Seq, end: Seq, rescue_point: Option<Seq>) {
@@ -133,6 +206,12 @@ impl Scoreboard {
         blocks_above >= 3 || bytes_above > 2 * mss
     }
 
+    /// The data believed to be in the network (RFC 6675 SetPipe).
+    pub(super) fn pipe(&self, outstanding: Range<Seq>, mss: usize, recovery: &Recovery) -> usize {
+        self.flight(outstanding.start, outstanding.end, mss, recovery)
+            .pipe
+    }
+
     fn flight(&self, una: Seq, high: Seq, mss: usize, recovery: &Recovery) -> Flight {
         let mut flight = Flight::default();
         let mut bytes_above = self.sacked_bytes();
@@ -157,6 +236,9 @@ impl Scoreboard {
                 if start < retransmitted_end {
                     flight.pipe += retransmitted_end - start;
                 }
+                // RFC 6675 counts retransmissions at or below HighRxt only. The rescue
+                // retransmission lies above it and is counted too, which is more
+                // conservative: it is in the network as much as any other.
                 if let Some((left, right)) = recovery.rescue {
                     let left = start.max(left);
                     let right = end.min(right);
@@ -279,7 +361,7 @@ mod tests {
         for (left, right) in [(10, 20), (30, 40), (50, 70)] {
             assert!(record(&mut board, una, high, Seq(left), Seq(right)));
         }
-        let mut recovery = Recovery::new(una);
+        let mut recovery = Recovery::new(una, 0, 0);
         recovery.sent(una, Seq(10), None);
         // The first retransmission and the last two original holes are in flight.
         assert_eq!(board.flight(una, high, 10, &recovery).pipe, 30);
@@ -312,12 +394,44 @@ mod tests {
     }
 
     #[test]
+    fn proportional_rate_reduction_spreads_the_reduced_window() {
+        // 200 octets outstanding at entry, reduced to 100 in segments of 10.
+        let mut recovery = Recovery::new(Seq(0), 190, 10);
+        // While pipe exceeds ssthresh, half of what is delivered may be sent.
+        recovery.on_delivered(10, false, 190, 100, 10);
+        assert_eq!(recovery.cwnd(), 195);
+        recovery.on_sent(10);
+        recovery.on_delivered(10, false, 180, 100, 10);
+        assert_eq!(recovery.cwnd(), 180);
+        recovery.on_delivered(10, false, 170, 100, 10);
+        assert_eq!(recovery.cwnd(), 175);
+        // An ACK that delivers nothing changes nothing.
+        recovery.on_delivered(0, false, 10, 100, 10);
+        assert_eq!(recovery.cwnd(), 175);
+        // Below ssthresh, the window grows back by what is delivered, plus a segment
+        // for an ACK that advances SND.UNA, not to ssthresh at once.
+        recovery.on_sent(5);
+        recovery.on_delivered(10, false, 20, 100, 10);
+        assert_eq!(recovery.cwnd(), 45);
+        recovery.on_sent(25);
+        recovery.on_delivered(10, true, 40, 100, 10);
+        assert_eq!(recovery.cwnd(), 60);
+        recovery.on_delivered(100, true, 40, 100, 10);
+        assert_eq!(recovery.cwnd(), 100);
+
+        // Without congestion control there is nothing to spread.
+        let mut recovery = Recovery::new(Seq(0), 100, 0);
+        recovery.on_delivered(0, false, 100, usize::MAX, 10);
+        assert_eq!(recovery.cwnd(), usize::MAX);
+    }
+
+    #[test]
     fn rescue_includes_tail_once_after_cumulative_progress() {
         let mut board = Scoreboard::default();
         let una = Seq(0);
         let high = Seq(60);
         assert!(record(&mut board, una, high, Seq(10), Seq(40)));
-        let mut recovery = Recovery::new(una);
+        let mut recovery = Recovery::new(una, 0, 0);
         recovery.sent(una, Seq(10), None);
         assert!(
             board

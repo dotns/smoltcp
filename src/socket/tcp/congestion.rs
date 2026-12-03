@@ -46,8 +46,11 @@ pub(super) trait Controller {
     /// Fired after an inferred loss via three duplicate acks.
     fn on_loss(&mut self, now: Instant, in_flight: usize) {}
 
-    /// Enter selective recovery with an uninflated congestion window. The
-    /// scoreboard accounts for data removed from the network by duplicate ACKs.
+    /// Enter selective recovery: reduce from the smaller of `in_flight` and the
+    /// congestion window, and set the window to the new slow start threshold, bounded
+    /// by the remote window, without the duplicate ACK inflation of `on_loss`. The
+    /// scoreboard accounts for data that duplicate ACKs report as delivered, and
+    /// proportional rate reduction paces the sends up to the reduced window.
     fn on_sack_loss(&mut self, now: Instant, in_flight: usize) {}
 
     /// Fired when the losses reported by `on_loss` since the last `on_loss_confirmed`

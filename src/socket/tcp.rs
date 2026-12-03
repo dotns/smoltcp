@@ -2182,19 +2182,70 @@ impl<'a> Socket<'a> {
         self.sack_dup_acks = 0;
     }
 
-    fn start_sack_recovery(&mut self, now: Instant, ack: TcpSeqNumber) {
+    /// Whether the scoreboard shows a loss at SND.UNA, outside of loss recovery: three
+    /// duplicate ACKs reported new data, or `IsLost` holds for the first hole (RFC 6675
+    /// section 5).
+    fn sack_shows_loss(&self) -> bool {
+        self.recover.is_none()
+            && self.remote_win_len > 0
+            && !self.sack.is_empty()
+            && (self.sack_dup_acks >= 3 || self.sack.first_is_lost(self.remote_mss))
+    }
+
+    /// Starts selective recovery. `inferred` tells a loss inferred from the scoreboard,
+    /// which the remote's reports of the retransmissions as duplicates can take back,
+    /// from one a probe has confirmed. `delivered` is what the ACK that starts recovery
+    /// reported as delivered.
+    fn start_sack_recovery(
+        &mut self,
+        now: Instant,
+        ack: TcpSeqNumber,
+        inferred: bool,
+        delivered: usize,
+    ) {
         self.recover = Some(self.empty_segment_seq());
         self.in_fast_recovery = true;
-        self.sack_recovery = Some(sack::Recovery::new(ack));
         self.fast_retransmit_at = None;
         self.probe_unresolved = false;
         self.probe_verdict_at = None;
         self.probe_late = None;
-        self.undo = None;
         let flight = self.flight_size().min(self.tx_buffer.len());
-        let controller = self.congestion_controller.inner_mut();
-        controller.on_loss_confirmed();
-        controller.on_sack_loss(now, flight);
+        if inferred {
+            // As for a third duplicate ACK: once every retransmission from here on is
+            // reported as a duplicate, the reduction is undone and the reordering
+            // window grows (RFC 2883 section 5, RFC 3708).
+            let retransmissions = self.pending_reports(now);
+            self.undo = Some(Undo {
+                retransmissions,
+                reduced: true,
+                fast: true,
+            });
+        } else {
+            self.undo = None;
+            self.congestion_controller.inner_mut().on_loss_confirmed();
+        }
+        self.congestion_controller
+            .inner_mut()
+            .on_sack_loss(now, flight);
+
+        let outstanding = flight.saturating_sub(self.sack.sacked_bytes());
+        self.sack_recovery = Some(sack::Recovery::new(ack, outstanding, delivered));
+        self.on_sack_delivered(delivered, false);
+    }
+
+    /// Updates the window of proportional rate reduction for an ACK in selective
+    /// recovery that reported `delivered` octets as delivered.
+    fn on_sack_delivered(&mut self, delivered: usize, safe: bool) {
+        let Some(recovery) = &self.sack_recovery else {
+            return;
+        };
+        let una = self.local_seq_no;
+        let high = una + self.flight_size().min(self.tx_buffer.len());
+        let pipe = self.sack.pipe(una..high, self.remote_mss, recovery);
+        let ssthresh = self.congestion_controller.inner().window();
+        if let Some(recovery) = &mut self.sack_recovery {
+            recovery.on_delivered(delivered, safe, pipe, ssthresh, self.remote_mss);
+        }
     }
 
     fn sack_segment(&self, mss: usize) -> Option<sack::Segment> {
@@ -2218,10 +2269,32 @@ impl<'a> Socket<'a> {
             una..high,
             recovery,
             mss,
-            self.congestion_controller.inner().window(),
+            recovery.cwnd(),
             window_end,
-            self.flight_size() < self.tx_buffer.len() && self.remote_last_seq < window_end,
+            self.sack_new_data(mss, window_end),
         )
+    }
+
+    /// Whether selective recovery may send new data: what the windows and the MSS allow
+    /// is not held back by the Nagle algorithm or sender-side SWS avoidance, as outside
+    /// of recovery, or a FIN is due after the last octet.
+    fn sack_new_data(&self, mss: usize, window_end: TcpSeqNumber) -> bool {
+        let sent_all = self.remote_last_seq == self.local_seq_no + self.tx_buffer.len();
+        let want_fin = matches!(
+            self.state,
+            State::FinWait1 | State::Closing | State::LastAck
+        );
+        if sent_all {
+            return want_fin;
+        }
+        if self.flight_size() >= self.tx_buffer.len() || self.remote_last_seq >= window_end {
+            return false;
+        }
+        let unsent = self.tx_buffer.len() - self.flight_size();
+        let size = (window_end - self.remote_last_seq).min(unsent).min(mss);
+        // Data is always in flight in recovery.
+        let nagle_holds = self.nagle && size < mss && !want_fin;
+        !nagle_holds && !self.sws_holds(size, mss)
     }
 
     /// Whether `repr` reports a duplicate segment: its first SACK block lies at or below
@@ -2273,6 +2346,11 @@ impl<'a> Socket<'a> {
             self.reorder_mult = (self.reorder_mult + 1).min(REORDER_MULT_MAX);
         }
         self.in_fast_recovery = false;
+        // Selective recovery ends as well. `recover` stays, so the duplicate ACKs of the
+        // data sent so far start no new recovery.
+        if self.sack_recovery.take().is_some() {
+            self.pending_fast_retransmit = false;
+        }
     }
 
     /// Number of octets transmitted but not yet ACKed.
@@ -3094,12 +3172,20 @@ impl<'a> Socket<'a> {
                 .set_remote_window(new_remote_win_len);
         }
 
+        // What this ACK reported as delivered, and whether it advanced SND.UNA without
+        // reporting anything new above a hole (RFC 9937 DeliveredData and SafeACK).
+        let mut sack_delivered = (0, false);
         if self.remote_has_sack
             && !sent_syn
             && let Some(ack) = repr.ack_number
         {
+            let sacked = self.sack.sacked_bytes();
+            let mut acked = 0;
             if ack > self.local_seq_no {
+                acked = ack - self.local_seq_no;
                 self.sack_dup_acks = 0;
+                // The wait for reordered segments starts over from the new SND.UNA.
+                self.fast_retransmit_at = None;
                 if self.sack_recovery.is_some() {
                     self.pending_fast_retransmit = false;
                 }
@@ -3112,10 +3198,17 @@ impl<'a> Socket<'a> {
             for &block in repr.sack_ranges.iter().flatten() {
                 new_sack |= self.sack.record(ack, high, block);
             }
-            if new_sack {
+            // RFC 6675 section 2 counts an ACK that reports new data as a duplicate
+            // even when it also advances SND.UNA, and section 5 only while not in
+            // loss recovery.
+            if new_sack && self.recover.is_none() {
                 self.sack_dup_acks = self.sack_dup_acks.saturating_add(1);
+            }
+            if new_sack {
                 self.probe_late = None;
             }
+            let delivered = (acked + self.sack.sacked_bytes()).saturating_sub(sacked);
+            sack_delivered = (delivered, acked > 0 && !new_sack);
         }
 
         let dsack = Self::is_dsack(repr);
@@ -3188,7 +3281,7 @@ impl<'a> Socket<'a> {
                     self.probe_unresolved = false;
                     self.probe_verdict_at = None;
                     if self.recover.is_none() && !self.sack.is_empty() {
-                        self.start_sack_recovery(now, ack_number);
+                        self.start_sack_recovery(now, ack_number, false, 0);
                     } else {
                         let in_flight = self.flight_size();
                         self.congestion_controller.inner_mut().on_loss_confirmed();
@@ -3406,12 +3499,18 @@ impl<'a> Socket<'a> {
             self.timer.set_for_fast_retransmit();
         }
 
-        if self.recover.is_none()
-            && self.remote_win_len > 0
-            && !self.sack.is_empty()
-            && (self.sack_dup_acks >= 3 || self.sack.first_is_lost(self.remote_mss))
-        {
-            self.start_sack_recovery(cx.now(), self.local_seq_no);
+        let (delivered, safe) = sack_delivered;
+        if self.sack_shows_loss() {
+            // After a needless recovery, wait for the segments ahead of the hole as the
+            // third duplicate ACK does (in the manner of RFC 8985's reordering window).
+            match self.reorder_delay() {
+                Some(delay) => {
+                    self.fast_retransmit_at.get_or_insert(cx.now() + delay);
+                }
+                None => self.start_sack_recovery(cx.now(), self.local_seq_no, true, delivered),
+            }
+        } else if delivered > 0 {
+            self.on_sack_delivered(delivered, safe);
         }
 
         // start/stop the Zero Window Probe timer.
@@ -3728,7 +3827,11 @@ impl<'a> Socket<'a> {
         if self.fast_retransmit_at.is_some_and(|at| cx.now() >= at) {
             self.fast_retransmit_at = None;
             if !self.tx_buffer.is_empty() && self.recover.is_none() {
-                self.start_fast_retransmit(cx.now());
+                if self.sack.is_empty() {
+                    self.start_fast_retransmit(cx.now());
+                } else if self.sack_shows_loss() {
+                    self.start_sack_recovery(cx.now(), self.local_seq_no, true, 0);
+                }
             }
         }
 
@@ -3859,7 +3962,7 @@ impl<'a> Socket<'a> {
                             self.recover = Some(self.empty_segment_seq());
                             self.in_fast_recovery = true;
                         } else {
-                            self.start_sack_recovery(cx.now(), self.local_seq_no);
+                            self.start_sack_recovery(cx.now(), self.local_seq_no, false, 0);
                         }
                     } else if self.remote_has_sack {
                         // The remote reports duplicates, so whether the probe was needed
@@ -4133,7 +4236,8 @@ impl<'a> Socket<'a> {
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
                 // flags, depending on whether the transmit half of the connection is open.
                 if sack_retransmission.is_none()
-                    && (self.sack_recovery.is_none() || !repr.payload.is_empty())
+                    && (self.sack_recovery.is_none()
+                        || matches!(sack_segment, Some(sack::Segment::New)))
                     && offset + repr.payload.len() == self.tx_buffer.len()
                 {
                     match self.state {
@@ -4208,6 +4312,9 @@ impl<'a> Socket<'a> {
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
 
+        if let Some(recovery) = &mut self.sack_recovery {
+            recovery.on_sent(repr.segment_len());
+        }
         if let Some(rescue) = sack_retransmission
             && let Some(recovery) = &mut self.sack_recovery
         {
@@ -4218,8 +4325,20 @@ impl<'a> Socket<'a> {
                     self.recover.filter(|_| rescue),
                 );
             }
+            // A probe counted itself when its timeout expired.
+            if !self.pending_fast_retransmit
+                && let Some(undo) = &mut self.undo
+            {
+                undo.retransmissions = undo.retransmissions.saturating_add(1);
+            }
             self.rtte.on_retransmit();
             self.retransmitted_at = cx.now();
+        }
+        if repr.sack_ranges[0].is_some() {
+            // Blocks sent on data segments and delayed ACKs are reported blocks too.
+            self.rx_sack_history = repr
+                .sack_ranges
+                .map(|block| block.map(|(left, _)| TcpSeqNumber(left as i32)));
         }
         // A failed emit leaves a pending retransmission available for retry.
         self.pending_fast_retransmit = false;
@@ -9275,6 +9394,272 @@ mod test {
         report_three_sack_blocks(&mut s, 2080);
         assert!(!s.sack.is_empty());
         assert!(s.sack_recovery.is_none());
+    }
+
+    /// The remote acknowledges `LOCAL_SEQ + ack` at `time` and reports `blocks`,
+    /// relative to `LOCAL_SEQ`, in its SACK option.
+    #[track_caller]
+    fn sack_at(s: &mut TestSocket, time: i64, ack: usize, blocks: &[(usize, usize)]) {
+        let mut sack_ranges = [None; 3];
+        for (range, &(left, right)) in sack_ranges.iter_mut().zip(blocks) {
+            *range = Some(((LOCAL_SEQ + left).0 as u32, (LOCAL_SEQ + right).0 as u32));
+        }
+        assert_eq!(
+            send(
+                s,
+                Instant::from_millis(time),
+                &TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + ack),
+                    sack_ranges,
+                    ..SEND_TEMPL
+                }
+            ),
+            None
+        );
+    }
+
+    /// Every segment that `dispatch` sends at `time`, as its offset from `LOCAL_SEQ`
+    /// and its payload.
+    #[track_caller]
+    fn sent_at(s: &mut TestSocket, time: i64) -> Vec<(usize, Vec<u8>)> {
+        s.cx.set_now(Instant::from_millis(time));
+        let mut sent = Vec::new();
+        for _ in 0..64 {
+            let mut segment = None;
+            s.socket
+                .dispatch(&mut s.cx, |_, _, (_, repr)| {
+                    segment = Some((repr.seq_number - LOCAL_SEQ, repr.payload.to_vec()));
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            match segment {
+                Some(segment) => sent.push(segment),
+                None => return sent,
+            }
+        }
+        panic!("dispatch does not stop sending");
+    }
+
+    /// `socket_with_rtt_measurement` for a remote with SACK, which was sent `payload`
+    /// in segments of three octets at 1000 ms, from `LOCAL_SEQ + 4`.
+    fn sack_socket_sent(payload: &[u8]) -> TestSocket {
+        let mut s = socket_with_rtt_measurement();
+        s.remote_has_sack = true;
+        s.send_slice(payload).unwrap();
+        let sent = sent_at(&mut s, 1000);
+        assert_eq!(sent.len(), payload.len().div_ceil(3));
+        s
+    }
+
+    #[test]
+    fn test_reordering_under_sack_is_undone_and_the_next_one_waits() {
+        let mut s = sack_socket_sent(b"bbbCCCdddEEEfff");
+        #[cfg(feature = "socket-tcp-reno")]
+        {
+            s.set_congestion_control(CongestionControl::Reno);
+            s.congestion_controller.inner_mut().set_mss(3);
+        }
+        let window = s.congestion_controller.inner().window();
+
+        // `bbb` is overtaken by the three segments after it.
+        sack_at(&mut s, 1010, 4, &[(7, 10)]);
+        sack_at(&mut s, 1012, 4, &[(7, 13)]);
+        sack_at(&mut s, 1014, 4, &[(7, 16)]);
+        assert!(s.sack_recovery.is_some());
+        #[cfg(feature = "socket-tcp-reno")]
+        assert!(s.congestion_controller.inner().window() < window);
+        assert_eq!(sent_at(&mut s, 1014), [(4, b"bbb".to_vec())]);
+        assert_eq!(
+            s.undo,
+            Some(Undo {
+                retransmissions: 1,
+                reduced: true,
+                fast: true
+            })
+        );
+
+        // The original arrives, and then the remote reports the retransmission as a
+        // duplicate: the reduction is taken back, and reordering was seen.
+        ack_at(&mut s, 1015, 19);
+        assert!(s.sack_recovery.is_none());
+        assert_eq!(s.reorder_mult, 0);
+        dsack_at(&mut s, 1020, 19, 4, 7);
+        assert_eq!(s.undo, None);
+        assert_eq!(s.reorder_mult, 1);
+        assert_eq!(s.congestion_controller.inner().window(), window);
+
+        // The next reordering waits a quarter of the smoothed RTT, and the ACK of
+        // the overtaken segment within it means that nothing was lost.
+        s.send_slice(b"gggHHHiiiJJJ").unwrap();
+        assert_eq!(sent_at(&mut s, 1100).len(), 4);
+        let wait = i64::from(s.rtte.srtt / 4);
+        assert!(wait > 0);
+        sack_at(&mut s, 1110, 19, &[(22, 25)]);
+        sack_at(&mut s, 1112, 19, &[(22, 28)]);
+        sack_at(&mut s, 1114, 19, &[(22, 31)]);
+        assert_eq!(
+            s.fast_retransmit_at,
+            Some(Instant::from_millis(1114 + wait))
+        );
+        assert!(s.sack_recovery.is_none());
+        assert!(sent_at(&mut s, 1114 + wait - 1).is_empty());
+        ack_at(&mut s, 1114 + wait - 1, 31);
+        assert_eq!(s.fast_retransmit_at, None);
+        assert!(s.recover.is_none());
+        assert!(s.congestion_controller.inner().window() >= window);
+        assert!(sent_at(&mut s, 5000).is_empty());
+    }
+
+    #[test]
+    fn test_sack_recovery_starts_after_the_wait_for_reordered_segments() {
+        let mut s = sack_socket_sent(b"bbbCCCdddEEEfff");
+        s.reorder_mult = 2;
+        sack_at(&mut s, 1010, 4, &[(7, 10)]);
+        sack_at(&mut s, 1012, 4, &[(7, 13)]);
+        sack_at(&mut s, 1014, 4, &[(7, 16)]);
+        // Two quarters of the 10 ms smoothed RTT.
+        assert_eq!(s.fast_retransmit_at, Some(Instant::from_millis(1019)));
+        // More reports do not push the deadline back.
+        sack_at(&mut s, 1016, 4, &[(7, 19)]);
+        assert_eq!(s.fast_retransmit_at, Some(Instant::from_millis(1019)));
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(1019))
+        );
+        assert!(sent_at(&mut s, 1018).is_empty());
+        assert_eq!(sent_at(&mut s, 1019), [(4, b"bbb".to_vec())]);
+        assert!(s.sack_recovery.is_some());
+        assert_eq!(s.fast_retransmit_at, None);
+        ack_at(&mut s, 1030, 19);
+        assert!(s.sack_recovery.is_none());
+        assert!(s.timer.is_idle());
+    }
+
+    #[test]
+    fn test_sack_recovery_with_a_real_loss_is_not_undone() {
+        let mut s = sack_socket_sent(b"bbbCCCdddEEEfff");
+        sack_at(&mut s, 1010, 4, &[(7, 10)]);
+        sack_at(&mut s, 1012, 4, &[(7, 13)]);
+        sack_at(&mut s, 1014, 4, &[(7, 16)]);
+        assert_eq!(sent_at(&mut s, 1014), [(4, b"bbb".to_vec())]);
+        // `fff` is lost as well, and its retransmission repairs it.
+        ack_at(&mut s, 1024, 16);
+        assert_eq!(sent_at(&mut s, 1024), [(16, b"fff".to_vec())]);
+        ack_at(&mut s, 1034, 19);
+        // Only the first retransmission is reported as a duplicate.
+        dsack_at(&mut s, 1040, 19, 4, 7);
+        assert!(s.undo.is_some());
+        assert_eq!(s.reorder_mult, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-reno")]
+    fn test_sack_recovery_spreads_the_reduced_window_over_the_acks() {
+        let payload: Vec<u8> = (0..60).map(|i| b'a' + i / 3).collect();
+        let mut s = socket_with_rtt_measurement();
+        s.remote_has_sack = true;
+        s.set_congestion_control(CongestionControl::Reno);
+        s.congestion_controller.inner_mut().set_mss(3);
+        s.send_slice(&payload).unwrap();
+        assert_eq!(sent_at(&mut s, 1000).len(), 20);
+
+        // A burst loss takes the first fifteen segments, and the last five arrive.
+        sack_at(&mut s, 1010, 4, &[(49, 52)]);
+        sack_at(&mut s, 1011, 4, &[(49, 55)]);
+        sack_at(&mut s, 1012, 4, &[(49, 58)]);
+        assert!(s.sack_recovery.is_some());
+        // Half of the 60 octets in flight.
+        assert_eq!(s.congestion_controller.inner().window(), 30);
+        // Only the fast retransmission goes out at once, not the 21 octets by which
+        // the reduced window exceeds pipe.
+        assert_eq!(sent_at(&mut s, 1012), [(4, payload[..3].to_vec())]);
+        // Each ACK lets out as much as it reported delivered.
+        sack_at(&mut s, 1013, 4, &[(49, 61)]);
+        assert_eq!(sent_at(&mut s, 1013), [(7, payload[3..6].to_vec())]);
+        sack_at(&mut s, 1014, 4, &[(49, 64)]);
+        assert_eq!(sent_at(&mut s, 1014), [(10, payload[6..9].to_vec())]);
+        // An ACK that advances SND.UNA and reports no new loss adds a segment.
+        sack_at(&mut s, 1022, 7, &[(49, 64)]);
+        assert_eq!(
+            sent_at(&mut s, 1022),
+            [
+                (13, payload[9..12].to_vec()),
+                (16, payload[12..15].to_vec())
+            ]
+        );
+        // Recovery completes.
+        let mut time = 1030;
+        while s.sack_recovery.is_some() {
+            let una = s.local_seq_no - LOCAL_SEQ;
+            sack_at(&mut s, time, una + 3, &[(49, 64)]);
+            sent_at(&mut s, time);
+            time += 1;
+            assert!(time < 1100);
+        }
+        ack_at(&mut s, time, 64);
+        assert_eq!(s.congestion_controller.inner().window(), 30);
+        assert!(s.timer.is_idle());
+    }
+
+    #[test]
+    fn test_sack_recovery_sends_fin_and_applies_nagle_to_new_data() {
+        let mut s = socket_sent_six_segments();
+        s.remote_has_sack = true;
+        report_three_sack_blocks(&mut s, 1080);
+        assert_eq!(
+            sent_at(&mut s, 1080)
+                .into_iter()
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>(),
+            [1, 7, 13]
+        );
+        assert!(s.sack_recovery.is_some());
+        // The retransmissions arrive, and the ACKs make room for new data. (The first
+        // lets out the rescue retransmission, RFC 6675 NextSeg rule 4.)
+        sack_at(&mut s, 1090, 7, &[(16, 19), (10, 13)]);
+        assert_eq!(sent_at(&mut s, 1090), [(13, b"eee".to_vec())]);
+        sack_at(&mut s, 1091, 13, &[(16, 19)]);
+
+        // A small write waits for more data, as outside of recovery.
+        s.send_slice(b"gg").unwrap();
+        assert!(sent_at(&mut s, 1091).is_empty());
+        assert_ne!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        s.send_slice(b"h").unwrap();
+        assert_eq!(sent_at(&mut s, 1091), [(19, b"ggh".to_vec())]);
+
+        // A FIN after the last octet does not wait for recovery to end.
+        s.close();
+        recv!(s, time 1092, Ok(TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 22,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        assert!(s.sack_recovery.is_some());
+        assert!(sent_at(&mut s, 1093).is_empty());
+        ack_at(&mut s, 1160, 23);
+        assert_eq!(s.state, State::FinWait2);
+        assert!(s.sack_recovery.is_none());
+    }
+
+    #[test]
+    fn test_sack_counts_an_advancing_ack_with_new_blocks_as_a_duplicate() {
+        let mut s = socket_sent_six_segments();
+        s.remote_has_sack = true;
+        // RFC 6675 section 2: an ACK that reports new data counts even when it also
+        // advances SND.UNA. Three reports of one octet each start recovery, which
+        // `IsLost` alone would not.
+        sack_at(&mut s, 1080, 4, &[(10, 11)]);
+        assert_eq!(s.sack_dup_acks, 1);
+        sack_at(&mut s, 1081, 4, &[(10, 12)]);
+        assert!(s.sack_recovery.is_none());
+        sack_at(&mut s, 1082, 4, &[(10, 13)]);
+        assert!(s.sack_recovery.is_some());
+        assert_eq!(s.sack_dup_acks, 3);
+        // Section 5: not while in loss recovery.
+        sack_at(&mut s, 1083, 4, &[(10, 13), (16, 17)]);
+        assert_eq!(s.sack_dup_acks, 3);
     }
 
     #[test]
