@@ -140,6 +140,10 @@ impl fmt::Display for State {
     }
 }
 
+const PACING_QUANTUM_US: u64 = 1000;
+const MIN_SEGMENTS_PER_QUANTUM: u64 = 4;
+const MAX_PACED_BURST: usize = 64;
+
 /// RFC 6298: (2.1) Until a round-trip time (RTT) measurement has been made for a
 /// segment sent between the sender and receiver, the sender SHOULD
 /// set RTO <- 1 second,
@@ -201,6 +205,8 @@ struct RttEstimator {
     // Using u32 instead of Duration to save space (Duration is i64)
     /// Smoothed RTT
     srtt: u32,
+    /// Smoothed ACK RTT used for pacing, in microseconds. Zero means no ACK sample.
+    pace_srtt_micros: u64,
     /// RTT variance.
     rttvar: u32,
     /// Retransmission Time-Out
@@ -218,6 +224,7 @@ impl Default for RttEstimator {
     fn default() -> Self {
         Self {
             have_measurement: false,
+            pace_srtt_micros: 0,
             srtt: 0,   // ignored, will be overwritten on first measurement.
             rttvar: 0, // ignored, will be overwritten on first measurement.
             rto: RTTE_INITIAL_RTO,
@@ -300,7 +307,19 @@ impl RttEstimator {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
-            self.sample((timestamp - sent_timestamp).total_millis() as u32);
+            let rtt = timestamp - sent_timestamp;
+            let sample = rtt.total_micros().max(1);
+            self.pace_srtt_micros = if self.have_measurement && self.pace_srtt_micros != 0 {
+                (self
+                    .pace_srtt_micros
+                    .saturating_mul(7)
+                    .saturating_add(sample)
+                    / 8)
+                .max(1)
+            } else {
+                sample
+            };
+            self.sample(rtt.total_millis() as u32);
             self.timestamp = None;
         }
     }
@@ -321,6 +340,7 @@ impl RttEstimator {
         if self.rto_count >= 3 {
             self.rto_count = 0;
             self.have_measurement = false;
+            self.pace_srtt_micros = 0;
             tcp_trace!("rtte: too many retransmissions, clearing srtt, rttvar.");
         }
     }
@@ -686,6 +706,7 @@ pub struct Socket<'a> {
     rx_reclaim: Option<ReceiveReclaim>,
     send_pacing: bool,
     next_paced_send: Option<Instant>,
+    coalesce_pacing: bool,
     startup: startup::Startup,
     /// Whether the last window field of a growable socket came from a SYN or SYN-ACK.
     remote_last_win_unscaled: bool,
@@ -857,6 +878,7 @@ impl<'a> Socket<'a> {
             rx_reclaim: None,
             send_pacing: false,
             next_paced_send: None,
+            coalesce_pacing: false,
             startup: startup::Startup::default(),
             remote_last_win_unscaled: false,
             remote_win_scale: None,
@@ -1350,6 +1372,7 @@ impl<'a> Socket<'a> {
         self.rx_reclaim = None;
         self.peer_timestamps = false;
         self.next_paced_send = None;
+        self.coalesce_pacing = false;
         self.startup = startup::Startup::default();
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
@@ -1758,7 +1781,28 @@ impl<'a> Socket<'a> {
     pub fn set_send_pacing(&mut self, enabled: bool) {
         self.send_pacing = enabled;
         self.next_paced_send = None;
+        self.coalesce_pacing = false;
         self.startup = startup::Startup::default();
+    }
+
+    /// Dispatch ready paced data at one timestamp, with a bounded burst per socket.
+    pub(crate) fn dispatch_egress<F, E>(&mut self, cx: &mut Context, mut emit: F) -> Result<(), E>
+    where
+        F: FnMut(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
+    {
+        for _ in 0..MAX_PACED_BURST {
+            let previous = self.next_paced_send;
+            self.dispatch(cx, &mut emit)?;
+            if !self.coalesce_pacing || self.next_paced_send == previous {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn pacing_is_ack_clocked(&self) -> bool {
+        // At this RTT one full congestion window fits in the timer quantum.
+        self.rtte.have_measurement && (1..=PACING_QUANTUM_US).contains(&self.rtte.pace_srtt_micros)
     }
 
     fn pacing_deadline(&self, now: Instant) -> Option<Instant> {
@@ -1774,12 +1818,36 @@ impl<'a> Socket<'a> {
         {
             return None;
         }
-        self.next_paced_send.filter(|&at| at > now)
+        let at = self.next_paced_send?;
+        if self.pacing_is_ack_clocked() {
+            return None;
+        }
+        let at = if self.coalesce_pacing {
+            Self::pacing_slot(at)
+        } else {
+            at
+        };
+        (at > now).then_some(at)
+    }
+
+    fn pacing_slot(at: Instant) -> Instant {
+        let micros = at.total_micros();
+        Instant::from_micros(micros - micros.rem_euclid(PACING_QUANTUM_US as i64))
     }
 
     fn record_paced_send(&mut self, now: Instant, bytes: usize) {
+        if self.pacing_is_ack_clocked() {
+            self.next_paced_send = None;
+            self.coalesce_pacing = false;
+            return;
+        }
         let Some(rtt) = self.measured_rtt() else {
             return;
+        };
+        let rtt = if self.rtte.pace_srtt_micros != 0 {
+            Duration::from_micros(self.rtte.pace_srtt_micros)
+        } else {
+            rtt
         };
         let controller = self.congestion_controller.inner();
         let cwnd = controller.window().max(bytes) as u64;
@@ -1792,11 +1860,16 @@ impl<'a> Socket<'a> {
         let spacing = (bytes as u64 * rtt.total_micros())
             .saturating_mul(5)
             .div_ceil(window);
-        // Bound accumulated sending credit to one millisecond of timer coalescing.
-        let start = self
-            .next_paced_send
-            .unwrap_or(now)
-            .max(now - Duration::from_millis(1));
+        // Coalesce only when at least four full segments fit in the timer quantum.
+        self.coalesce_pacing = (self.remote_mss as u64 * rtt.total_micros()).saturating_mul(5)
+            <= window.saturating_mul(PACING_QUANTUM_US / MIN_SEGMENTS_PER_QUANTUM);
+        // Spend credit for the current slot only, even when a wake arrives late.
+        let floor = if self.coalesce_pacing {
+            Self::pacing_slot(now)
+        } else {
+            now - Duration::from_micros(PACING_QUANTUM_US)
+        };
+        let start = self.next_paced_send.unwrap_or(now).max(floor);
         self.next_paced_send = Some(start + Duration::from_micros(spacing));
     }
 
@@ -9311,6 +9384,78 @@ mod test {
         ack_at(&mut s, 1160, 19);
         assert!(s.timer.is_idle());
         assert_eq!(s.send_queue(), 0);
+    }
+
+    #[test]
+    fn test_pacing_coalesces_short_deadlines() {
+        let mut s = socket_established_with_buffer_sizes(8192, 8192);
+        s.remote_last_ts = Some(Instant::from_millis(10));
+        s.remote_mss = 1000;
+        s.remote_win_len = 8192;
+        s.rtte.have_measurement = true;
+        s.rtte.srtt = 1;
+        s.set_send_pacing(true);
+        s.send_slice(&[1; 4000]).unwrap();
+
+        recv!(s, time 10, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            window_len: 8192,
+            payload: &[1; 1000],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 10, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1001,
+            ack_number: Some(REMOTE_SEQ + 1),
+            window_len: 8192,
+            payload: &[1; 1000],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_pacing_quantum_respects_slot_and_slow_deadline() {
+        let mut s = socket_established();
+        s.set_send_pacing(true);
+        s.send_slice(b"pending").unwrap();
+        s.next_paced_send = Some(Instant::from_micros(10_500));
+        s.coalesce_pacing = true;
+        assert_eq!(
+            s.pacing_deadline(Instant::from_micros(9_999)),
+            Some(Instant::from_micros(10_000))
+        );
+        assert_eq!(s.pacing_deadline(Instant::from_micros(10_000)), None);
+
+        s.coalesce_pacing = false;
+        assert_eq!(
+            s.pacing_deadline(Instant::from_micros(10_000)),
+            Some(Instant::from_micros(10_500))
+        );
+    }
+
+    #[test]
+    fn test_pacing_uses_ack_clock_when_rtt_fits_one_quantum() {
+        let mut s = socket_established();
+        s.set_send_pacing(true);
+        s.send_slice(b"pending").unwrap();
+        let start = Instant::from_micros(10_000);
+        let ack = Instant::from_micros(11_000);
+        s.next_paced_send = Some(Instant::from_micros(11_500));
+        s.rtte.on_send(start, LOCAL_SEQ + 1);
+        s.rtte.on_ack(ack, LOCAL_SEQ + 1);
+        assert_eq!(s.rtte.pace_srtt_micros, 1000);
+        assert_eq!(s.pacing_deadline(ack), None);
+
+        s.rtte.on_send(start, LOCAL_SEQ + 2);
+        s.rtte.on_ack(Instant::from_micros(11_008), LOCAL_SEQ + 2);
+        s.remote_last_seq = LOCAL_SEQ + 2;
+        assert_eq!(s.rtte.pace_srtt_micros, 1001);
+        assert_eq!(s.pacing_deadline(ack), Some(Instant::from_micros(11_500)));
+
+        for _ in 0..3 {
+            s.rtte.on_rto();
+        }
+        assert_eq!(s.rtte.pace_srtt_micros, 0);
     }
 
     #[test]

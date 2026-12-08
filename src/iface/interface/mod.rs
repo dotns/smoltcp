@@ -783,7 +783,7 @@ impl Interface {
                 }
                 #[cfg(feature = "socket-tcp")]
                 Socket::Tcp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, meta, (ip, tcp)| {
+                    socket.dispatch_egress(&mut self.inner, |inner, meta, (ip, tcp)| {
                         respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp)))
                     })
                 }
