@@ -27,7 +27,7 @@ pub(crate) struct Item<'a> {
 /// A handle, identifying a socket in an Interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct SocketHandle(usize);
+pub struct SocketHandle(pub(super) usize);
 
 impl fmt::Display for SocketHandle {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -142,6 +142,16 @@ impl<'a> SocketSet<'a> {
     /// Iterate every socket in this set.
     pub(crate) fn items(&self) -> impl Iterator<Item = &Item<'a>> + '_ {
         self.sockets.iter().filter_map(|x| x.inner.as_ref())
+    }
+
+    /// Iterate from a storage slot and wrap around, skipping vacant slots.
+    pub(crate) fn items_mut_from(&mut self, start: usize) -> impl Iterator<Item = &mut Item<'a>> {
+        let start = start.min(self.sockets.len());
+        let (before, after) = self.sockets.split_at_mut(start);
+        after
+            .iter_mut()
+            .chain(before)
+            .filter_map(|slot| slot.inner.as_mut())
     }
 
     /// Iterate every socket in this set.

@@ -61,6 +61,7 @@ fn setup_with_device(medium: Medium, device: &mut impl Device) -> Interface {
 pub struct TestingDevice {
     pub(crate) tx_queue: VecDeque<Vec<u8>>,
     pub(crate) rx_queue: VecDeque<Vec<u8>>,
+    pub(crate) tx_limit: usize,
     max_transmission_unit: usize,
     medium: Medium,
 }
@@ -75,6 +76,7 @@ impl TestingDevice {
         TestingDevice {
             tx_queue: VecDeque::new(),
             rx_queue: VecDeque::new(),
+            tx_limit: usize::MAX,
             max_transmission_unit: match medium {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => 1514,
@@ -111,7 +113,7 @@ impl Device for TestingDevice {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(TxToken {
+        (self.tx_queue.len() < self.tx_limit).then_some(TxToken {
             queue: &mut self.tx_queue,
         })
     }

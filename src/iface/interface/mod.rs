@@ -116,6 +116,7 @@ pub struct Interface {
     pub(crate) inner: InterfaceInner,
     fragments: FragmentsBuffer,
     fragmenter: Fragmenter,
+    egress_start: usize,
 }
 
 /// The device independent part of an Ethernet network interface.
@@ -269,6 +270,7 @@ impl Interface {
                 reassembly_timeout: Duration::from_secs(60),
             },
             fragmenter: Fragmenter::new(),
+            egress_start: 0,
             inner: InterfaceInner {
                 now,
                 caps,
@@ -722,7 +724,7 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        for item in sockets.items_mut_from(self.egress_start) {
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -731,6 +733,7 @@ impl Interface {
             }
 
             let mut neighbor_addr = None;
+            let mut emitted = false;
             let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
                 neighbor_addr = Some(response.ip_repr().dst_addr());
                 let t = device.transmit(inner.now).ok_or_else(|| {
@@ -742,6 +745,7 @@ impl Interface {
                     .dispatch_ip(t, meta, response, &mut self.fragmenter)
                     .map_err(|_| EgressError::Dispatch)?;
 
+                emitted = true;
                 result = PollResult::SocketStateChanged;
 
                 Ok(())
@@ -808,7 +812,12 @@ impl Interface {
             };
 
             match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
+                Err(EgressError::Exhausted) => {
+                    // If this socket already sent a packet, give the next one the
+                    // next transmit opportunity. Otherwise retry this socket first.
+                    self.egress_start = item.meta.handle.0 + usize::from(emitted);
+                    break;
+                }
                 Err(EgressError::Dispatch) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
                     // requests from the socket. However, without an additional rate limiting
